@@ -20,7 +20,8 @@ Gilt für alle Repos des Projekts (`ruehrlink_esp`, `ruehrlink_app`, `ruehrlink_
   (`git branch -d …`, `git push origin --delete …`). Der `--no-ff`-Merge-Commit hält fest, was der Branch war.
 - Größere Änderungen können mit dem Skill `coding-with-ai:start-change` laufen (Branch, Worktree, Abschluss mit
   Merge in `development` und Aufräumen). Dessen Story/Spec/Plan unter `docs/` sind Entwicklernotizen und kommen
-  nicht ins öffentliche Repo.
+  nicht ins öffentliche Repo (`docs/` ist ignoriert). Vor dem Entfernen eines Worktrees werden sie in den
+  `docs/`-Ordner des Haupt-Checkouts kopiert – `Ruehrlink/git-aufraeumen.sh` macht das automatisch.
 
 ## Commit-Nachrichten
 
