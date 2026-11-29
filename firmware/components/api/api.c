@@ -15,6 +15,7 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
+#include "esp_https_server.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
@@ -33,6 +34,7 @@
 #include "recipes.h"
 #include "sequencer.h"
 #include "storage.h"
+#include "tls_cert.h"
 #include "update.h"
 
 static const char *TAG = "api";
@@ -65,7 +67,11 @@ static const char *const FEATURES[] = {
     "diag",             // GET /diag
 };
 
-static httpd_handle_t s_server;
+static httpd_handle_t s_server;      // Port 80, unverschlüsselt (Apps bis 0.6, Übergang)
+static httpd_handle_t s_tls_server;  // Port 8443, TLS mit eigenem Zertifikat der Box
+
+#define TLS_PORT      8443
+#define TLS_CLIENTS   4  // 3 Handys + 1 Reserve; Messung siehe docs/architektur.md
 
 // ---------------------------------------------------------------------------
 // Hilfen
@@ -183,19 +189,25 @@ static cJSON *seq_json(const sequencer_info_t *i)
 // ---------------------------------------------------------------------------
 // WebSocket: Ereignisse an alle verbundenen Apps
 
+static void broadcast_to(httpd_handle_t hd, const char *msg)
+{
+    if (!hd) return;
+    size_t n = MAX_CLIENTS;
+    int fds[MAX_CLIENTS];
+    if (httpd_get_client_list(hd, &n, fds) != ESP_OK) return;
+    httpd_ws_frame_t f = {.type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)msg, .len = strlen(msg)};
+    for (size_t i = 0; i < n; i++) {
+        if (httpd_ws_get_fd_info(hd, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) httpd_ws_send_frame_async(hd, fds[i], &f);
+    }
+}
+
+// Läuft im Task des Port-80-Servers; httpd_ws_send_frame_async ist auch für den TLS-Server von dort erlaubt
+// (er stellt den Versand in dessen eigene Warteschlange).
 static void broadcast_work(void *arg)
 {
     char *msg = arg;
-    size_t n = MAX_CLIENTS;
-    int fds[MAX_CLIENTS];
-    if (httpd_get_client_list(s_server, &n, fds) == ESP_OK) {
-        httpd_ws_frame_t f = {.type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)msg, .len = strlen(msg)};
-        for (size_t i = 0; i < n; i++) {
-            if (httpd_ws_get_fd_info(s_server, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
-                httpd_ws_send_frame_async(s_server, fds[i], &f);
-            }
-        }
-    }
+    broadcast_to(s_server, msg);
+    broadcast_to(s_tls_server, msg);
     free(msg);
 }
 
@@ -1141,6 +1153,45 @@ static esp_err_t on_open(httpd_handle_t hd, int sockfd)
     return ESP_OK;
 }
 
+// Verschlüsselte App-API auf Port 8443 (feat-001). Port 443 gehört dem Kenwood-Server, ctrl_port 32770 auch.
+static esp_err_t tls_start(void)
+{
+    const char *cert, *key;
+    size_t cert_len, key_len;
+    esp_err_t err = tls_cert_load_or_create(net_device_id(), &cert, &cert_len, &key, &key_len);
+    if (err != ESP_OK) return err;
+
+    httpd_ssl_config_t cfg = HTTPD_SSL_CONFIG_DEFAULT();
+    cfg.servercert = (const uint8_t *)cert;  // bleibt bis zum Neustart im RAM (wird pro Verbindung gelesen)
+    cfg.servercert_len = cert_len;
+    cfg.prvtkey_pem = (const uint8_t *)key;
+    cfg.prvtkey_len = key_len;
+    cfg.port_secure = TLS_PORT;
+    cfg.httpd.ctrl_port = 32771;
+    cfg.httpd.max_open_sockets = TLS_CLIENTS;
+    cfg.httpd.lru_purge_enable = true;
+    cfg.httpd.max_uri_handlers = 32;
+    cfg.httpd.uri_match_fn = httpd_uri_match_wildcard;
+    cfg.httpd.stack_size = 8192;
+    cfg.httpd.open_fn = on_open;  // nur Heim-WLAN
+    err = httpd_ssl_start(&s_tls_server, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "TLS-Server: %s", esp_err_to_name(err));
+        return err;
+    }
+    // Messstand (Aufgabe 1): nur Info, Diagnose und Live-Kanal
+    const httpd_uri_t uris[] = {
+        {.uri = "/api/v1/info", .method = HTTP_GET, .handler = h_info},
+        {.uri = "/api/v1/state", .method = HTTP_GET, .handler = h_state},
+        {.uri = "/api/v1/diag", .method = HTTP_GET, .handler = h_diag},
+        {.uri = "/api/v1/ws", .method = HTTP_GET, .handler = ws_handler, .is_websocket = true,
+         .ws_pre_handshake_cb = ws_pre_handshake},
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(s_tls_server, &uris[i]);
+    ESP_LOGI(TAG, "Verschluesselte App-API auf Port %d bereit", TLS_PORT);
+    return ESP_OK;
+}
+
 esp_err_t api_start(void)
 {
     auth_init(on_pair_request);
@@ -1190,5 +1241,7 @@ esp_err_t api_start(void)
     esp_event_handler_register(APPLIANCE_EVENT, ESP_EVENT_ANY_ID, on_appliance_event, NULL);
     esp_event_handler_register(SEQUENCER_EVENT, ESP_EVENT_ANY_ID, on_sequencer_event, NULL);
     ESP_LOGI(TAG, "App-API auf Port 80 bereit");
+
+    if (tls_start() != ESP_OK) ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar");
     return ESP_OK;
 }
