@@ -19,10 +19,10 @@ Thumbs.db
 # absichtlich öffentliches Zertifikat für die Maschinen-Seite (siehe README dort)
 !firmware/components/kenwood/certs/*.pem
 
-# Entwicklernotizen: nur lokal, nicht im öffentlichen Repo (docs/api.md bleibt öffentlich)
-docs/architektur.md
-docs/testplan.md
-docs/updates.md
+# Entwicklernotizen (auch Story/Spec/Plan von coding-with-ai): nur lokal, nicht im öffentlichen Repo.
+# Einzige Ausnahme: docs/api.md bleibt öffentlich.
+docs/*
+!docs/api.md
 
 # Python
 __pycache__/
