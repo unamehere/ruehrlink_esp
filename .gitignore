@@ -26,3 +26,6 @@ docs/updates.md
 
 # Python
 __pycache__/
+
+# Worktrees des Skills coding-with-ai:start-change
+.worktrees/
