@@ -111,6 +111,7 @@ static void set_connected(bool on)
     if (!on) s_ws_fd = -1;
     else s_connect_count++;
     ESP_LOGI(TAG, "%s", on ? "*** Maschine verbunden ***" : "Maschine getrennt");
+    led_set_connected(on);
     appliance_set_status(&s_st);
 }
 
@@ -231,7 +232,6 @@ static esp_err_t stop(void)
 // Zertifikat (Drop Kitchen, CN 192.168.4.1, certs/setup_server.pem). Wir vertrauen genau diesem
 // einen Zertifikat, Byte für Byte; nur die Zeitprüfung entfällt (abgelaufen, Brücke ohne Uhr).
 static mbedtls_x509_crt s_pin;
-static bool s_pin_loaded;
 
 static int pin_verify(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
 {
@@ -243,12 +243,12 @@ static int pin_verify(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *fla
 
 static esp_err_t pin_attach(void *conf)
 {
-    if (!s_pin_loaded) {
-        mbedtls_x509_crt_init(&s_pin);
-        if (mbedtls_x509_crt_parse(&s_pin, setup_cert_start, setup_cert_end - setup_cert_start) != 0) {
-            return ESP_FAIL;
-        }
-        s_pin_loaded = true;
+    // Bei jeder Verbindung neu einlesen: CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT gibt die CA-Kette nach dem
+    // Handshake frei – ein einmal geladenes Zertifikat wäre ab der zweiten Verbindung leer (/join scheiterte).
+    mbedtls_x509_crt_free(&s_pin);   // nach der Freigabe genullt, doppelt freigeben ist unkritisch
+    mbedtls_x509_crt_init(&s_pin);
+    if (mbedtls_x509_crt_parse(&s_pin, setup_cert_start, setup_cert_end - setup_cert_start) != 0) {
+        return ESP_FAIL;
     }
     mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(conf, &s_pin, NULL);
@@ -328,6 +328,18 @@ static esp_err_t onboard(void)
         s_onboarding = false;
         return ESP_ERR_NO_MEM;
     }
+    return ESP_OK;
+}
+
+// Maschine neu koppeln (POST /machine/repair): Die Maschine kennt Name und Passwort unseres WLANs.
+// Wir vergeben ein neues Passwort (der Name bleibt, F18), trennen sie und vergessen das Zertifikat
+// ihrer Waage. Bis zur nächsten Kopplung (onboard) kommt sie nicht mehr herein.
+static esp_err_t forget(void)
+{
+    if (s_onboarding) return ESP_ERR_INVALID_STATE;
+    kenwood_scale_forget();
+    net_ap_renew_password();
+    kenwood_check_alive();  // Verbindung sofort als getrennt erkennen, nicht erst nach dem Timeout
     return ESP_OK;
 }
 
@@ -540,6 +552,7 @@ static const appliance_driver_t s_driver = {
     .send_program = send_program,
     .stop = stop,
     .onboard = onboard,
+    .forget = forget,
     .scale_watch = kenwood_scale_watch,
 };
 

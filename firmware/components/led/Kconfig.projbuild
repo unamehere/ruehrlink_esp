@@ -1,9 +1,52 @@
-menu "Ruehrlink: Status-LED"
+menu "Ruehrlink: Status-LED und Schuesselbeleuchtung"
 
-config RL_LED_GPIO
-    int "GPIO der RGB-Status-LED (WS2812)"
-    default 48
+config RL_LED_R_GPIO
+    int "Status-LED: GPIO rot"
+    default 22
     help
-        DevKit und eigene Platine: GPIO48.
+        Rot und gruen je ueber einen 2N7002 an 5 V, aktiv high, gedimmt per LEDC. Rot + gruen = gelb.
+
+config RL_LED_G_GPIO
+    int "Status-LED: GPIO gruen"
+    default 23
+
+config RL_LED_G_SCALE
+    int "Status-LED: Helligkeit gruen in Prozent von rot"
+    range 1 100
+    default 15
+    help
+        Platine Rev. 3: R6 (330 Ohm) ist fuer die gruene LED zu klein, sie ist viel heller als rot.
+        Bis zur naechsten Revision wird gruen hier gedrosselt.
+
+config RL_LED_CONNECTED_PCT
+    int "Daueranzeige Maschine verbunden: Helligkeit gruen in Prozent (0 = aus)"
+    range 0 100
+    default 10
+    help
+        Zwischen den kurzen Signalen leuchtet gruen gedimmt, solange die Maschine verbunden ist.
+        Prozent der normalen Signal-Helligkeit; 0 schaltet die Daueranzeige ab.
+
+config RL_STRIP_DATA_GPIO
+    int "Schuesselbeleuchtung: Daten-GPIO (WS2812/SK6812)"
+    default 0
+    help
+        Ruehrlink-Platine: IO0 -> 2N7002 -> J3 Pin 2. Der Pegelwandler invertiert (RL_STRIP_INVERT).
+
+config RL_STRIP_INVERT
+    bool "Schuesselbeleuchtung: Datensignal invertieren"
+    default y
+    help
+        Platine Rev. 3: Datenleitung ueber einen 2N7002 mit Pull-up auf 5 V - invertiert.
+
+config RL_STRIP_EN_GPIO
+    int "Schuesselbeleuchtung: GPIO 5-V-Schalter (-1 = keiner)"
+    default 1
+    help
+        Ruehrlink-Platine: IO1 schaltet ueber Q5/Q4 die 5 V an der Buchse J3 (aktiv high).
+
+config RL_STRIP_LEDS
+    int "Schuesselbeleuchtung: Anzahl LEDs"
+    range 1 300
+    default 30
 
 endmenu

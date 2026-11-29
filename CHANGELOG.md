@@ -8,6 +8,74 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 ## Unveröffentlicht
 
+## 0.6.1 – 27.11.2026
+
+Gleicher Stand wie die Testversion 0.6.1-rc.1.
+
+### Sicherheit
+- **Alles löschen:** Zurücksetzen aus der App kann jetzt auch alle Rezepte, Fotos, Programme und Protokolle
+  löschen (microSD wird formatiert, interner Speicher gelöscht) – vor Weitergabe oder Verkauf. Das 5×-Aus/Ein
+  lässt die Daten wie bisher stehen.
+- Kopplung: Eine laufende Kopplungsanfrage kann nicht mehr von einem anderen Gerät im WLAN ersetzt und damit
+  übernommen werden. Weitere Anfragen bekommen bis zu 60 s „bitte später“.
+- Die App-Schnittstelle ist nur noch im Heim-WLAN erreichbar, nicht über das WLAN der Maschine.
+- Zugangs-Token werden mit fester Laufzeit verglichen.
+- Meldeweg für Sicherheitslücken: `SECURITY.md`.
+
+### Sonstiges
+- Releases enthalten zusätzlich `werkbank-basis-<v>.zip` (Bootloader, Partitionstabelle, OTA-Daten) zum
+  Einrichten neuer Boxen per USB.
+
+## 0.6.0 – 24.11.2026
+
+**Nur noch für die Rührlink-Platine (ESP32-C6).** Frühe Entwicklungsboxen mit ESP32-S3 werden nicht mehr
+unterstützt; ein Update-Image für den falschen Chip lehnt die Box gleich zu Beginn ab.
+
+### Neu
+- Firmware für die Rührlink-Platine: 8 MB Flash, microSD per SPI, Logs und Flashen über USB-C.
+- Status-LED rot/grün: Signale nur noch kurz; einzige Daueranzeige ist ein schwaches Grün, solange die Maschine
+  verbunden ist.
+- Werksdaten: Einrichtungs-Code und Seriennummer werden bei der Herstellung gespeichert und überstehen Werksreset
+  und Updates; das Etikett bleibt gültig.
+- `/api/v1/info` meldet den Chip (`chip`).
+- Vorbereitet: Treiber für eine WS2812-Schüsselbeleuchtung an der Buchse der Platine (noch nicht in der App).
+
+### Behoben
+- Maschine koppeln scheiterte beim Übergeben der Zugangsdaten, und die Waage verband sich nach dem ersten Mal
+  nicht mehr (Zertifikat ging nach der ersten Verbindung verloren, F28).
+
+## 0.5.1 – 22.11.2026
+
+### Behoben
+- Der Start am Gerät wird zuverlässig erkannt, auch wenn Statusmeldungen verloren gehen; der Programmstand wird
+  während eines Programms regelmäßig neu verteilt (F26).
+
+### Geändert
+- Ausführlicheres Protokoll der Programm-Zustandswechsel mit Anlass und freiem Speicher.
+
+## 0.5.0 – 22.11.2026
+
+### Neu
+- `GET /api/v1/diag` mit Zustand und den letzten Log-Ausgaben des Rührlink für „Problem melden“ (Fähigkeit
+  `diag`). **Sicherheit:** Passwörter, Einrichtungs-Code und Tokens werden vor dem Speichern maskiert.
+- „Maschine neu koppeln“ ohne Werksreset: `POST /api/v1/machine/repair` (Fähigkeit `machine.repair`).
+  Heim-WLAN, Handys und Rezepte bleiben.
+- Rezepte und Fotos liegen auf einer microSD (SPI). Ohne Karte wie bisher im internen Speicher; vorhandene Daten
+  werden einmal auf eine leere Karte kopiert. `/info` meldet `storage.backend` = `sd` oder `flash`.
+
+### Geändert
+- Der Name des Maschinen-WLANs wird einmal festgeschrieben und ändert sich durch Updates nicht mehr (F18).
+- `appliance.paired` in `/info` wird dauerhaft gemerkt.
+- Das eigene Maschinen-WLAN erscheint nicht mehr in der WLAN-Liste der Einrichtung.
+
+## 0.4.0 – 21.11.2026
+
+### Neu
+- Der Rührlink meldet der App, welche Funktionen er kann. App und Rührlink lassen sich dadurch unabhängig
+  voneinander aktualisieren.
+- Updates gibt es als eine einzige Datei `ruehrlink-<version>.rlfw` auf der GitHub-Release-Seite; die App
+  spielt sie auf.
+
 ## 0.3.3 – 15.11.2026
 
 ### Geändert

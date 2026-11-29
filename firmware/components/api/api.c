@@ -16,11 +16,18 @@
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 
 #include "appliance.h"
 #include "auth.h"
+#include "diag.h"
 #include "factory.h"
 #include "net.h"
 #include "recipes.h"
@@ -32,6 +39,31 @@ static const char *TAG = "api";
 
 #define MAX_BODY    4096   // Programme mit bis zu 20 Schritten
 #define MAX_CLIENTS 8
+
+// App-API (docs/api.md): innerhalb einer Hauptversion nur additive Änderungen.
+// Bruch → API_VERSION + 1 und die alte Version noch mindestens ein Jahr in API_SUPPORTED mitführen.
+#define API_VERSION 1
+static const int API_SUPPORTED[] = {1};
+
+// Was diese Firmware kann; die App schaltet Funktionen danach frei. Einträge nur hinzufügen,
+// innerhalb einer API_VERSION nie entfernen oder umbenennen.
+static const char *const FEATURES[] = {
+    "machine",          // POST /machine/program, /machine/stop
+    "machine.onboard",  // POST /machine/onboard
+    "machine.repair",   // POST /machine/repair (Maschine neu koppeln, ohne Werksreset)
+    "scale",            // POST /scale/watch, WS weight
+    "scale.tare",       // POST /scale/tare
+    "sequence",         // /sequence/start|abort, GET /sequence, WS seq
+    "programs",         // GET /programs
+    "recipes",          // /recipes, WS recipes
+    "media",            // /media
+    "time",             // POST /time
+    "pair",             // POST /pair, /pair/approve, WS pairRequest
+    "reset",            // POST /reset
+    "reset.wipe",       // POST /reset {"wipe":true}: zusätzlich Rezepte, Fotos, Protokolle löschen
+    "ota",              // POST /ota
+    "diag",             // GET /diag
+};
 
 static httpd_handle_t s_server;
 
@@ -174,7 +206,13 @@ static void broadcast(const char *type, cJSON *data)
     cJSON_AddItemToObject(m, "d", data);
     char *s = cJSON_PrintUnformatted(m);
     cJSON_Delete(m);
-    if (s && httpd_queue_work(s_server, broadcast_work, s) != ESP_OK) free(s);
+    if (!s && strcmp(type, "weight") != 0) ESP_LOGW(TAG, "WS: %s nicht verteilt (kein RAM)", type);
+    if (s && httpd_queue_work(s_server, broadcast_work, s) != ESP_OK) {
+        free(s);
+        // Waage-Nachrichten kommen oft – Verluste dort nur selten melden, alles andere immer (F26)
+        static uint32_t dropped;
+        if (strcmp(type, "weight") != 0 || (dropped++ % 50) == 0) ESP_LOGW(TAG, "WS: %s nicht verteilt", type);
+    }
 }
 
 static void on_appliance_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -253,7 +291,16 @@ static esp_err_t h_info(httpd_req_t *req)
     cJSON_AddStringToObject(o, "id", net_device_id());
     cJSON_AddStringToObject(o, "name", "Rührlink");
     cJSON_AddStringToObject(o, "fw", esp_app_get_description()->version);
-    cJSON_AddNumberToObject(o, "api", 1);
+    cJSON_AddStringToObject(o, "chip", CONFIG_IDF_TARGET);
+    cJSON_AddNumberToObject(o, "api", API_VERSION);
+    cJSON *sup = cJSON_AddArrayToObject(o, "apiSupported");
+    for (size_t i = 0; i < sizeof(API_SUPPORTED) / sizeof(API_SUPPORTED[0]); i++) {
+        cJSON_AddItemToArray(sup, cJSON_CreateNumber(API_SUPPORTED[i]));
+    }
+    cJSON *feat = cJSON_AddArrayToObject(o, "features");
+    for (size_t i = 0; i < sizeof(FEATURES) / sizeof(FEATURES[0]); i++) {
+        cJSON_AddItemToArray(feat, cJSON_CreateString(FEATURES[i]));
+    }
 
     uint64_t total = 0, free_b = 0;
     cJSON *s = cJSON_AddObjectToObject(o, "storage");
@@ -267,7 +314,7 @@ static esp_err_t h_info(httpd_req_t *req)
     appliance_get_status(&st);
     const appliance_caps_t *c = appliance_caps();
     cJSON *a = cJSON_AddObjectToObject(o, "appliance");
-    cJSON_AddBoolToObject(a, "paired", st.connected);  // TODO: dauerhaft merken, sobald es die Kopplung gibt
+    cJSON_AddBoolToObject(a, "paired", appliance_paired() || st.connected);
     cJSON_AddBoolToObject(a, "connected", st.connected);
     if (c) {
         cJSON *k = cJSON_AddObjectToObject(a, "caps");
@@ -493,6 +540,21 @@ static esp_err_t h_onboard(httpd_req_t *req)
     if (!authorized(req)) return ESP_OK;
     esp_err_t err = appliance_onboard();
     if (err == ESP_ERR_INVALID_STATE) return send_error(req, "409 Conflict", "busy");
+    if (err != ESP_OK) return send_error(req, "500 Internal Server Error", esp_err_to_name(err));
+    return send_json(req, "202 Accepted", cJSON_CreateObject());
+}
+
+// Maschine neu koppeln: Kopplung vergessen, Heim-WLAN, App-Kopplungen und Rezepte bleiben.
+// Danach führt die App durch die Kopplung (POST /machine/onboard).
+static esp_err_t h_repair(httpd_req_t *req)
+{
+    if (!authorized(req)) return ESP_OK;
+    appliance_status_t st;
+    appliance_get_status(&st);
+    if (sequencer_active() || st.active) return send_error(req, "409 Conflict", "busy");
+    esp_err_t err = appliance_forget();
+    if (err == ESP_ERR_INVALID_STATE) return send_error(req, "409 Conflict", "busy");
+    if (err == ESP_ERR_NOT_SUPPORTED) return send_error(req, "501 Not Implemented", "not_supported");
     if (err != ESP_OK) return send_error(req, "500 Internal Server Error", esp_err_to_name(err));
     return send_json(req, "202 Accepted", cJSON_CreateObject());
 }
@@ -845,8 +907,16 @@ static esp_err_t h_ota(httpd_req_t *req)
 static esp_err_t h_reset(httpd_req_t *req)
 {
     if (!authorized(req)) return ESP_OK;
-    ESP_LOGW(TAG, "Werksreset aus der App");
-    factory_reset_later(500);
+    bool wipe = false;
+    if (req->content_len) {
+        cJSON *b = read_body(req);
+        if (!b) return ESP_OK;
+        wipe = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(b, "wipe"));
+        cJSON_Delete(b);
+    }
+    ESP_LOGW(TAG, "Werksreset aus der App%s", wipe ? " - alles loeschen" : "");
+    if (wipe) factory_wipe_later(500);
+    else factory_reset_later(500);
     return send_json(req, "202 Accepted", cJSON_CreateObject());
 }
 
@@ -865,6 +935,139 @@ static esp_err_t h_time(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
+// --- Diagnose („Problem melden“) ----------------------------------------------------
+
+static const char *reset_reason_name(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_EXT: return "external";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT: return "wdt";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_SDIO: return "sdio";
+    case ESP_RST_USB: return "usb";
+    case ESP_RST_JTAG: return "jtag";
+    case ESP_RST_EFUSE: return "efuse";
+    case ESP_RST_PWR_GLITCH: return "power_glitch";
+    case ESP_RST_CPU_LOCKUP: return "cpu_lockup";
+    default: return "unknown";
+    }
+}
+
+// Log als JSON-String-Inhalt escapen (ohne Anführungszeichen). out braucht 6 × n Byte.
+static size_t json_escape(const char *in, size_t n, char *out)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c == '\n') {
+            out[o++] = '\\';
+            out[o++] = 'n';
+        } else if (c == '\t') {
+            out[o++] = '\\';
+            out[o++] = 't';
+        } else if (c == '\r') {
+            continue;
+        } else if (c < 0x20 || c == 0x7f) {
+            o += sprintf(out + o, "\\u%04x", c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    return o;
+}
+
+#define DIAG_READ 256
+
+// GET /api/v1/diag → Zustand der Brücke + letzte Log-Ausgaben (Zugangsdaten maskiert, siehe diag.h).
+// Das Log wird in Stücken direkt aus dem Ringpuffer gestreamt, damit kein zweiter 8-KB-Puffer nötig ist.
+static esp_err_t h_diag(httpd_req_t *req)
+{
+    if (!authorized(req)) return ESP_OK;
+    uint32_t pos, end;
+    diag_log_span(&pos, &end);  // Stand jetzt festhalten – was beim Senden dazukommt, gehört nicht mehr dazu
+    bool wrapped = end - pos >= CONFIG_RL_DIAG_LOG_SIZE;
+
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "fw", esp_app_get_description()->version);
+    cJSON_AddStringToObject(o, "idf", esp_get_idf_version());
+    cJSON_AddNumberToObject(o, "uptimeS", (double)(esp_timer_get_time() / 1000000));
+    cJSON_AddStringToObject(o, "resetReason", reset_reason_name(esp_reset_reason()));
+    cJSON *h = cJSON_AddObjectToObject(o, "heap");
+    cJSON_AddNumberToObject(h, "free", esp_get_free_heap_size());
+    cJSON_AddNumberToObject(h, "minFree", esp_get_minimum_free_heap_size());
+    cJSON_AddNumberToObject(h, "internalFree", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(h, "internalMinFree", heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(h, "largestBlock", heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    cJSON *w = cJSON_AddObjectToObject(o, "wifi");
+    cJSON_AddBoolToObject(w, "configured", net_home_configured());
+    cJSON_AddBoolToObject(w, "connected", net_home_connected());
+    int rssi;
+    if (net_home_rssi(&rssi)) cJSON_AddNumberToObject(w, "rssi", rssi);
+    else cJSON_AddNullToObject(w, "rssi");
+    const char *werr = net_home_error();
+    if (werr) cJSON_AddStringToObject(w, "error", werr);
+    else cJSON_AddNullToObject(w, "error");
+    appliance_status_t st;
+    appliance_get_status(&st);
+    cJSON *a = cJSON_AddObjectToObject(o, "appliance");
+    cJSON_AddBoolToObject(a, "connected", st.connected);
+    cJSON_AddBoolToObject(a, "active", st.active);
+    sequencer_info_t si;
+    sequencer_get(&si);
+    cJSON_AddStringToObject(o, "sequence", sequencer_state_name(si.state));
+    cJSON *ota = cJSON_AddObjectToObject(o, "ota");
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    cJSON_AddStringToObject(ota, "running", run ? run->label : "?");
+    esp_ota_img_states_t ost;
+    cJSON_AddBoolToObject(ota, "pendingVerify",
+                          run && esp_ota_get_state_partition(run, &ost) == ESP_OK && ost == ESP_OTA_IMG_PENDING_VERIFY);
+    cJSON_AddBoolToObject(o, "logTruncated", wrapped);
+
+    char *head = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    char *buf = malloc(DIAG_READ + DIAG_READ * 6 + 1);
+    if (!head || !buf) {
+        free(head);
+        free(buf);
+        return httpd_resp_send_500(req);
+    }
+    char *esc = buf + DIAG_READ;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    size_t hl = strlen(head);
+    head[hl - 1] = '\0';  // schließende Klammer weg, "log" kommt dahinter
+    bool ok = httpd_resp_send_chunk(req, head, hl - 1) == ESP_OK &&
+              httpd_resp_send_chunk(req, ",\"log\":\"", 8) == ESP_OK;
+    free(head);
+    bool skip_partial = wrapped;  // erste Zeile ist nach dem Überlauf meist abgeschnitten
+    size_t n;
+    while (ok && (n = diag_log_read(&pos, end, buf, DIAG_READ)) > 0) {
+        const char *p = buf;
+        if (skip_partial) {
+            const char *nl = memchr(buf, '\n', n);
+            if (!nl) continue;
+            skip_partial = false;
+            n -= (size_t)(nl + 1 - buf);
+            p = nl + 1;
+        }
+        size_t el = json_escape(p, n, esc);
+        if (el) ok = httpd_resp_send_chunk(req, esc, el) == ESP_OK;
+    }
+    if (ok) ok = httpd_resp_send_chunk(req, "\"}", 2) == ESP_OK;
+    if (ok) httpd_resp_send_chunk(req, NULL, 0);
+    free(buf);
+    return ok ? ESP_OK : ESP_FAIL;
+}
+
 static esp_err_t h_pair(httpd_req_t *req)
 {
     cJSON *b = req->content_len ? read_body(req) : cJSON_CreateObject();
@@ -876,6 +1079,11 @@ static esp_err_t h_pair(httpd_req_t *req)
     if (r == AUTH_PAIR_TOKEN) {
         cJSON_AddStringToObject(o, "token", token);
         return send_json(req, "200 OK", o);
+    }
+    if (r == AUTH_PAIR_BUSY) {
+        cJSON_AddStringToObject(o, "error", "busy");
+        httpd_resp_set_hdr(req, "Retry-After", "60");
+        return send_json(req, "429 Too Many Requests", o);
     }
     cJSON_AddStringToObject(o, "pairing", "waiting");
     cJSON_AddStringToObject(o, "id", id);
@@ -904,6 +1112,35 @@ static void on_pair_request(const char *id, const char *name)
 
 void api_issue_token(char *out, size_t len) { auth_new_token(out, len); }
 
+// Die App-API gibt es nur im Heim-WLAN. Verbindungen über das WLAN der Maschine (AP, NET_AP_IP)
+// werden gleich beim Öffnen geschlossen – dort hat nur die Maschine etwas zu suchen (EN 18031 GEC).
+static bool local_is_ap(int sockfd)
+{
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (getsockname(sockfd, (struct sockaddr *)&local, &len) != 0) return false;
+    uint32_t ap = ipaddr_addr(NET_AP_IP);
+    if (local.ss_family == AF_INET) return ((struct sockaddr_in *)&local)->sin_addr.s_addr == ap;
+#if CONFIG_LWIP_IPV6
+    // httpd lauscht mit IPv6 auf beiden Protokollen: IPv4 kommt dann als ::ffff:a.b.c.d
+    if (local.ss_family == AF_INET6) {
+        const uint8_t *b = ((struct sockaddr_in6 *)&local)->sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        return memcmp(b, mapped, sizeof(mapped)) == 0 && memcmp(b + 12, &ap, 4) == 0;
+    }
+#endif
+    return false;
+}
+
+static esp_err_t on_open(httpd_handle_t hd, int sockfd)
+{
+    if (local_is_ap(sockfd)) {
+        ESP_LOGW(TAG, "Verbindung ueber das Maschinen-WLAN abgelehnt");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 esp_err_t api_start(void)
 {
     auth_init(on_pair_request);
@@ -914,6 +1151,7 @@ esp_err_t api_start(void)
     cfg.max_uri_handlers = 32;  // Waage, Rezepte, Fotos
     cfg.uri_match_fn = httpd_uri_match_wildcard;  // /recipes/{id}, /media/{sha256}
     cfg.stack_size = 8192;  // Signaturprüfung beim Update
+    cfg.open_fn = on_open;  // nur Heim-WLAN
     esp_err_t err = httpd_start(&s_server, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "HTTP-Server: %s", esp_err_to_name(err));
@@ -927,6 +1165,7 @@ esp_err_t api_start(void)
         {.uri = "/api/v1/scale/watch", .method = HTTP_POST, .handler = h_scale_watch},
         {.uri = "/api/v1/scale/tare", .method = HTTP_POST, .handler = h_scale_tare},
         {.uri = "/api/v1/machine/onboard", .method = HTTP_POST, .handler = h_onboard},
+        {.uri = "/api/v1/machine/repair", .method = HTTP_POST, .handler = h_repair},
         {.uri = "/api/v1/sequence/start", .method = HTTP_POST, .handler = h_seq_start},
         {.uri = "/api/v1/sequence/abort", .method = HTTP_POST, .handler = h_seq_abort},
         {.uri = "/api/v1/sequence", .method = HTTP_GET, .handler = h_seq_get},
@@ -938,6 +1177,7 @@ esp_err_t api_start(void)
         {.uri = "/api/v1/media/*", .method = HTTP_GET, .handler = h_media_get},
         {.uri = "/api/v1/media/*", .method = HTTP_PUT, .handler = h_media_put},
         {.uri = "/api/v1/time", .method = HTTP_POST, .handler = h_time},
+        {.uri = "/api/v1/diag", .method = HTTP_GET, .handler = h_diag},
         {.uri = "/api/v1/reset", .method = HTTP_POST, .handler = h_reset},
         {.uri = "/api/v1/ota", .method = HTTP_POST, .handler = h_ota},
         {.uri = "/api/v1/pair", .method = HTTP_POST, .handler = h_pair},

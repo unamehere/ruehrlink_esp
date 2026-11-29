@@ -1,6 +1,7 @@
 # Lokale App-API des Rührlink (v1, Entwurf)
 
-Die API ist nur im Heim-WLAN erreichbar. Sie ist die einzige Schnittstelle zwischen
+Die API ist nur im Heim-WLAN erreichbar (seit 0.6.1 auch technisch: Verbindungen über das WLAN der Maschine
+schließt die Brücke sofort). Sie ist die einzige Schnittstelle zwischen
 Brücke und App und wird in beiden Repos (`ruehrlink_esp`, `ruehrlink_app`) gegen diese Datei
 entwickelt. Änderungen hier zuerst, dann im Code.
 
@@ -24,7 +25,9 @@ Die Brücke hat **keine Taste für Kunden** (Entscheidung 12.11.). Gekoppelt wir
         „Neues Gerät möchte sich verbinden – erlauben?“.
      3. Eine App bestätigt: `POST /api/v1/pair/approve` mit `{"id":"…"}` (mit Token) → `204`.
      4. Die neue App ruft `POST /api/v1/pair` erneut auf → `200 {"token":"…"}` (einmalig).
-     Ohne Bestätigung verfällt die Anfrage nach 60 s.
+     Ohne Bestätigung verfällt die Anfrage nach 60 s. Solange eine Anfrage offen ist, beantwortet die Brücke
+     weitere neue Anfragen mit `429 {"error":"busy"}` (`Retry-After: 60`, seit 0.6.1) – eine laufende Anfrage
+     wird nie ersetzt, damit sie niemand im WLAN übernehmen kann.
 3. Alle weiteren Aufrufe mit Header `Authorization: Bearer <token>` (WebSocket: `?token=`).
 4. Nur im **Entwicklermodus** der Firmware bestätigt zusätzlich die BOOT-Taste des DevKits.
 
@@ -34,7 +37,7 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
 
 | Methode | Pfad | Zweck |
 |---|---|---|
-| GET | `/api/v1/info` | Gerät: id, name, fw, Maschine gekoppelt?, Speicher frei |
+| GET | `/api/v1/info` | Gerät: id, name, fw, api, Fähigkeiten, Maschine gekoppelt?, Speicher frei |
 | GET | `/api/v1/state` | aktueller Maschinenstatus (wie WS `status`, geräteneutrale Feldnamen) |
 | POST | `/api/v1/machine/program` | Einzelwerte senden `{"temperature":°C,"time":s,"speed":n}` |
 | POST | `/api/v1/machine/stop` | Programm stoppen |
@@ -51,11 +54,13 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
 | PUT | `/api/v1/media/{sha256}` | Foto hochladen (max. 1 MB) |
 | GET | `/api/v1/programs` | Programme (feste Abläufe) |
 | POST | `/api/v1/machine/onboard` | Maschine koppeln (Ablauf siehe architektur.md) |
+| POST | `/api/v1/machine/repair` | Maschine neu koppeln: nur die Kopplung mit der Maschine vergessen (siehe unten) |
 | POST | `/api/v1/ota` | Firmware-Update hochladen (siehe [`updates.md`](updates.md)) |
 | POST | `/api/v1/pair` | Kopplung anfragen (siehe oben) |
 | POST | `/api/v1/pair/approve` | Kopplungsanfrage bestätigen `{"id"}` |
 | POST | `/api/v1/reset` | Werksreset (siehe unten), danach Neustart |
 | POST | `/api/v1/time` | Uhrzeit von der App setzen (die Brücke hat kein Internet/NTP) |
+| GET | `/api/v1/diag` | Diagnose für „Problem melden“: Zustand der Brücke + letzte Log-Ausgaben (siehe unten) |
 
 ### `GET /api/v1/info`
 
@@ -64,9 +69,11 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
   "id": "98C0",
   "name": "Rührlink",
   "fw": "0.1.0",
+  "chip": "esp32c6",
   "api": 1,
   "apiSupported": [1],
-  "features": ["scale", "scale.tare", "recipes", "media", "sequence", "programs", "ota"],
+  "features": ["machine", "machine.onboard", "machine.repair", "scale", "scale.tare", "sequence", "programs",
+               "recipes", "media", "time", "pair", "reset", "ota", "diag"],
   "storage": {"backend": "sd", "totalKB": 30000000, "freeKB": 29000000},
   "appliance": {
     "paired": true,
@@ -91,14 +98,39 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
 }
 ```
 
+`chip`: Chip der Box (Rührlink-Platine: `esp32c6`; frühe Entwicklungsboxen: `esp32s3`). Eine Update-Datei muss
+zum Chip passen, sonst lehnt die Box sie gleich zu Beginn des Uploads ab.
+
 - `api`: Hauptversion dieser API. `apiSupported`: alle Hauptversionen, die die Brücke gerade spricht.
 - `features`: was diese Firmware kann. Die App schaltet Funktionen danach frei; neue Fähigkeiten kommen nur
   hinzu, innerhalb eines `api` verschwindet keine. Regeln siehe [`updates.md`](updates.md#versionen-und-kompatibilität).
-  *(TODO: in der Firmware noch nicht umgesetzt.)*
+  Seit Firmware 0.4.0. Ältere Firmware (0.3.x) liefert `api: 1`, aber weder `apiSupported` noch `features` –
+  die App nimmt dann `[1]` und alle Fähigkeiten aus der Tabelle an, die mit „0.3“ markiert sind.
+  Fehlt `api` ganz, gilt `1`. Unbekannte Einträge ignoriert die App.
+
+| Fähigkeit | seit | bedeutet |
+|---|---|---|
+| `machine` | 0.3 | `POST /machine/program`, `/machine/stop` |
+| `machine.onboard` | 0.3 | `POST /machine/onboard` |
+| `machine.repair` | 0.5.0 | `POST /machine/repair` |
+| `scale` | 0.3 | `POST /scale/watch`, WS `weight` |
+| `scale.tare` | 0.3 | `POST /scale/tare` |
+| `sequence` | 0.3 | `/sequence/start`, `/sequence/abort`, `GET /sequence`, WS `seq` |
+| `programs` | 0.3 | `GET /programs` |
+| `recipes` | 0.3 | `/recipes`, WS `recipes` |
+| `media` | 0.3 | `/media` |
+| `time` | 0.3 | `POST /time` |
+| `pair` | 0.3 | `POST /pair`, `/pair/approve`, WS `pairRequest` |
+| `reset` | 0.3 | `POST /reset` |
+| `reset.wipe` | 0.6.1 | `POST /reset` mit `{"wipe":true}` – zusätzlich alle Nutzerdaten löschen |
+| `ota` | 0.3 | `POST /ota` |
+| `diag` | 0.5.0 | `GET /diag` |
 
 ### Einzelheiten
 
-- `POST /api/v1/reset` – Antwort `202`, nach 0,5 s Werksreset und Neustart. Gelöscht: Heim-WLAN, alle
+- `POST /api/v1/reset` – optional Body `{"wipe": true}` (Fähigkeit `reset.wipe`): zusätzlich microSD
+  formatieren und Flash-Speicher löschen (Rezepte, Fotos, Programme, Protokolle) – „alles löschen“ vor
+  Weitergabe/Verkauf. Ohne `wipe` wie bisher: Antwort `202`, nach 0,5 s Werksreset und Neustart. Gelöscht: Heim-WLAN, alle
   App-Tokens, Passwort des Maschinen-WLANs (Maschine muss neu gekoppelt werden). Bleibt: Einrichtungs-Code
   (QR auf dem Etikett) und Rezepte. Ohne App: Netzteil 5× kurz hintereinander aus/ein (< 10 s an).
 
@@ -115,6 +147,21 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
   **Während der Kopplung ist die Brücke im Heim-WLAN nicht erreichbar** (ca. 10 s bis 3 min): die STA geht ins
   Setup-WLAN der Maschine und hält danach den Kanal. Die App zeigt den Schritt an und verbindet danach neu;
   Ergebnis dann über `GET /info` (`appliance.connected`). Die WS-Meldungen `searching`/`sent` gehen evtl. verloren.
+- `POST /api/v1/machine/repair` – „Maschine neu koppeln“ ohne Werksreset. Kein Body, Antwort `202 {}`.
+  Die Brücke vergibt ein **neues Passwort fürs Maschinen-WLAN** (der Name bleibt, s. u.), trennt die Maschine,
+  vergisst das Zertifikat ihrer Waage und setzt `appliance.paired` auf `false`. Heim-WLAN, App-Kopplungen,
+  Rezepte und Einrichtungs-Code bleiben. Die Maschine kommt erst nach einer neuen Kopplung
+  (`POST /machine/onboard`) wieder herein – die App führt direkt danach durch diesen Schritt.
+  `409 {"error":"busy"}`, solange ein Programm läuft, die Maschine arbeitet oder gerade gekoppelt wird.
+- **Name des Maschinen-WLANs** (`Ruehrlink-XXXX`): wird beim ersten Start gebildet und im NVS festgeschrieben;
+  danach ändert ihn kein Update mehr (auch nicht bei einer Umbenennung des Produkts). Brücken ohne Eintrag
+  (bis Firmware 0.4.0) schreiben beim ersten Start den bisherigen Namen fest. Nur der Werksreset löscht ihn.
+- `storage`: eingehängter Speicher. `backend` = `"sd"` (microSD) oder `"flash"` (Rückfall ohne lesbare Karte:
+  SD-Emulation im internen Flash, ca. 10 MB), `totalKB`/`freeKB` gelten für genau diesen Speicher. Ist gar nichts
+  eingehängt, `backend: "none"` ohne Größen. Steckt beim Start eine leere Karte und liegen Daten im Flash,
+  kopiert die Brücke sie einmal auf die Karte (der Flash bleibt unverändert).
+- `appliance.paired`: seit 0.5.0 dauerhaft gemerkt – `true` ab der ersten Verbindung der Maschine, bis zu
+  `POST /machine/repair` oder Werksreset. Vorher war es gleich `connected`.
 
 - `POST /api/v1/sequence/start` – Body entweder `{"programId":"eischnee"}` (Datei `/data/programs/<id>.json`)
   oder inline `{"name":"Pizzateig","steps":[{"speed":7,"time":60,"temperature":0,"label":"Unterrühren"}, …]}`
@@ -125,10 +172,29 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
   `404 {"error":"program"}`, `409 {"error":"not_connected|busy|not_ready"}` (`not_ready` = Schüssel fehlt
   oder Kopf offen).
 - `POST /api/v1/ota` – Body = Firmware-Image (`application/octet-stream`, mit `Content-Length`), Header
-  `X-Sha256: <hex>` und `X-Signature: <hex, 64 Byte r||s>` aus dem `manifest.json` der App. Antwort `202`, nach 1 s
+  `X-Sha256: <hex>` und `X-Signature: <hex, 64 Byte r||s>` aus dem `manifest.json` der Update-Datei (`.rlfw`). Antwort `202`, nach 1 s
   Neustart in die neue Firmware. Die Brücke ist während des Uploads (ca. 30 s) für andere Anfragen blockiert –
   den Fortschritt zählt die App selbst (gesendete Bytes). Fehler: `400 {"error":"header|upload|size|sha256|signature|image"}`,
   `409 {"error":"busy"}` (Programm oder Maschine läuft), `413 {"error":"size"}`. Danach `GET /info` → `fw` prüfen.
+- `GET /api/v1/diag` – nur mit Token. Für „Problem melden“ in der App; die App zeigt den Inhalt vor dem Versenden an.
+  ```json
+  {"fw":"0.5.0","idf":"v6.1","uptimeS":5321,"resetReason":"poweron",
+   "heap":{"free":181234,"minFree":150112,"internalFree":181234,"internalMinFree":150112,"largestBlock":65536},
+   "wifi":{"configured":true,"connected":true,"rssi":-58,"error":null},
+   "appliance":{"connected":true,"active":false},"sequence":"idle",
+   "ota":{"running":"ota_0","pendingVerify":false},
+   "logTruncated":true,
+   "log":"I (5310) api: …
+I (5320) kenwood: …
+"}
+  ```
+  `resetReason`: `poweron|external|software|panic|int_wdt|task_wdt|wdt|deepsleep|brownout|sdio|usb|jtag|efuse|power_glitch|cpu_lockup|unknown`.
+  `rssi` in dBm, `null` ohne Heim-WLAN. `wifi.error` wie bei der Einrichtung (`auth|not_found|other`).
+  `log`: die letzten Log-Ausgaben der Firmware seit dem Start (Ringpuffer im RAM, 8 KB, nach einem Neustart leer,
+  Farbcodes entfernt). `logTruncated: true` = ältere Ausgaben sind schon überschrieben, die erste unvollständige
+  Zeile ist weggelassen. Zugangsdaten werden **vor dem Speichern** maskiert (`*`): Maschinen- und Heim-WLAN-Passwort,
+  Einrichtungs-Code (PoP), 32-stellige Hex-Folgen (App-Tokens) und Werte nach `password|passwort|passwd|pass|pwd|psk|pop|token|secret|key`
+  mit `:` oder `=`. Die WLAN-Namen (SSID) bleiben lesbar. Seit Firmware 0.5.0 (Fähigkeit `diag`).
 - `POST /api/v1/sequence/abort` – Antwort `202`; `409 {"error":"idle"}`, wenn nichts läuft.
 - Während ein Programm läuft, antworten `POST /machine/program` mit `409 {"error":"busy"}`;
   `POST /machine/stop` bricht das Programm ab (wie `/sequence/abort`).
@@ -197,6 +263,7 @@ Brücke → App:
   `remainingS` zählt dann die Warmhaltezeit; beenden mit `POST /machine/stop`), `lidClosed` (Kopf/Deckel verriegelt),
   `bowlTemp`/`tempSet` in °C, `speedSet`, `remainingS` in Sekunden. Gerätespezifische Namen bleiben im Treiber.
 - `seq` kommt bei jeder Änderung von Zustand/Schritt, bei Schritten ohne Motor zusätzlich 1×/s.
+  Solange ein Programm aktiv ist, spätestens alle 5 s auch ohne Änderung (verpasste Nachrichten, ab Firmware 0.5.x).
   `step` zählt ab 1 (`0` = kein Programm). `programId` ist `null` bei Inline-Programmen.
   `state`: `idle` · `waiting_start` (Knopf an der Maschine drücken) · `running` · `paused` · `done` · `aborted`.
   `reason`: `null` · `press_start` · `lid_open` · `bowl_missing` · `machine_paused` (am Gerät angehalten) ·
