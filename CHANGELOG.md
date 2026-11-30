@@ -8,6 +8,11 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 ## Unveröffentlicht
 
+### Neu
+
+- Einrichtung per **WPS-Taste am Router**: Die App startet WPS über Bluetooth, der Rührlink übernimmt die
+  Zugangsdaten vom Router (2 Minuten Zeit).
+
 ### Behoben
 
 - Eine nicht lesbare SD-Karte fällt jetzt auf: Die Box meldet den Zustand der Karte (fehlt / nicht lesbar), statt
