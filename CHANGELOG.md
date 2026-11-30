@@ -8,6 +8,11 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 ## Unveröffentlicht
 
+### Neu
+
+- Einrichtung per **WPS-Taste am Router**: Die App startet WPS über Bluetooth, der Rührlink übernimmt die
+  Zugangsdaten vom Router (2 Minuten Zeit).
+
 ### Sicherheit
 
 - **Verschlüsselte Verbindung zur App** (Port 8443): Jede Box hat ein eigenes Zertifikat, die App prüft genau

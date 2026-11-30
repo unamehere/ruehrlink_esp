@@ -26,6 +26,11 @@ const char *net_ap_password(void);
 
 // Heim-WLAN setzen (speichert dauerhaft) und verbinden.
 esp_err_t net_home_set(const char *ssid, const char *password);
+
+// WPS mit der Taste am Router (2 min). Ergebnis über net_wps_state(): idle | running | ok | timeout | failed |
+// overlap; bei ok übernimmt die Box die Zugangsdaten wie net_home_set().
+esp_err_t net_wps_start(void);
+const char *net_wps_state(void);
 bool net_home_connected(void);
 // Signalstärke des Heim-WLANs in dBm; false, wenn nicht verbunden.
 bool net_home_rssi(int *rssi);

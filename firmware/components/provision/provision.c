@@ -156,6 +156,17 @@ static esp_err_t ep_info(uint32_t sid, const uint8_t *in, ssize_t inlen, uint8_t
     const char *err = net_home_error();
     if (err) cJSON_AddStringToObject(home, "error", err);
     else cJSON_AddNullToObject(home, "error");
+    // Vorhandensein = Box kann WPS (feat-004); ältere Firmware hat das Feld nicht.
+    cJSON_AddStringToObject(o, "wps", net_wps_state());
+    return reply(o, out, outlen);
+}
+
+// WPS anstoßen (Taste am Router). Ergebnis über rl-info → wps.
+static esp_err_t ep_wps(uint32_t sid, const uint8_t *in, ssize_t inlen, uint8_t **out, ssize_t *outlen, void *p)
+{
+    esp_err_t err = net_wps_start();
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", err == ESP_OK);
     return reply(o, out, outlen);
 }
 
@@ -334,8 +345,8 @@ esp_err_t provision_start(void)
         ESP_LOGE(TAG, "init: %s", esp_err_to_name(err));
         return err;
     }
-    const char *eps[] = {"rl-info", "rl-scan", "rl-wifi", "rl-token"};
-    for (int i = 0; i < 4; i++) network_prov_mgr_endpoint_create(eps[i]);
+    const char *eps[] = {"rl-info", "rl-scan", "rl-wifi", "rl-token", "rl-wps"};
+    for (int i = 0; i < 5; i++) network_prov_mgr_endpoint_create(eps[i]);
 
     esp_event_handler_register(NETWORK_PROV_EVENT, NETWORK_PROV_END, on_prov_event, NULL);
     err = network_prov_mgr_start_provisioning(NETWORK_PROV_SECURITY_2, (const void *)&s_sec2, s_name, NULL);
@@ -348,6 +359,7 @@ esp_err_t provision_start(void)
     network_prov_mgr_endpoint_register("rl-scan", ep_scan, NULL);
     network_prov_mgr_endpoint_register("rl-wifi", ep_wifi, NULL);
     network_prov_mgr_endpoint_register("rl-token", ep_token, NULL);
+    network_prov_mgr_endpoint_register("rl-wps", ep_wps, NULL);
     s_running = true;
 
     s_scan_lock = xSemaphoreCreateMutex();

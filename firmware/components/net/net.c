@@ -11,6 +11,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_wps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
@@ -21,6 +22,12 @@
 #include "net_priv.h"
 
 static const char *TAG = "net";
+
+static const char WPS_RUNNING[] = "running";
+static const char WPS_OK[] = "ok";
+static const char WPS_TIMEOUT[] = "timeout";
+static const char WPS_FAILED[] = "failed";
+static const char WPS_OVERLAP[] = "overlap";
 
 #define NVS_NS "net"
 #define AP_PASS_LEN 12
@@ -38,6 +45,8 @@ static esp_netif_t *s_sta_netif;
 static esp_timer_handle_t s_reconnect_timer;
 static uint32_t s_backoff_ms = RECONNECT_MIN_MS;
 static volatile bool s_home_connected;
+// WPS (Taste am Router, feat-004): NULL = nie gestartet, sonst running | ok | timeout | failed | overlap
+static const char *volatile s_wps;
 static volatile bool s_home_paused;
 static volatile uint8_t s_last_reason;  // letzter Trennungsgrund Heim-WLAN (0 = keiner)
 static bool s_temp_active;          // STA steckt gerade in einem fremden WLAN (Kopplung)
@@ -149,7 +158,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         wifi_event_sta_disconnected_t *e = data;
         s_home_connected = false;
         if (!s_temp_active) s_last_reason = e->reason;
-        if (s_home_paused) break;
+        // Während WPS trennt der Supplicant selbst – nicht dazwischen neu verbinden.
+        if (s_home_paused || s_wps == WPS_RUNNING) break;
         ESP_LOGW(TAG, "Heim-WLAN getrennt (Grund %d), neuer Versuch in %lu s", e->reason,
                  (unsigned long)(s_backoff_ms / 1000));
         esp_timer_stop(s_reconnect_timer);
@@ -157,6 +167,38 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         s_backoff_ms = s_backoff_ms * 2 > RECONNECT_MAX_MS ? RECONNECT_MAX_MS : s_backoff_ms * 2;
         break;
     }
+    case WIFI_EVENT_STA_WPS_ER_SUCCESS: {
+        // Zugangsdaten vom Router: wie rl-wifi weiter (speichern, verbinden). Ohne Liste hat der Supplicant sie
+        // schon in die Station-Konfiguration geschrieben.
+        const wifi_event_sta_wps_er_success_t *e = data;
+        char ssid[33] = {0}, pass[65] = {0};
+        if (e && e->ap_cred_cnt > 0) {
+            memcpy(ssid, e->ap_cred[0].ssid, sizeof(e->ap_cred[0].ssid));
+            memcpy(pass, e->ap_cred[0].passphrase, sizeof(e->ap_cred[0].passphrase));
+        } else {
+            wifi_config_t cfg = {0};
+            esp_wifi_get_config(WIFI_IF_STA, &cfg);
+            memcpy(ssid, cfg.sta.ssid, sizeof(cfg.sta.ssid));
+            memcpy(pass, cfg.sta.password, sizeof(cfg.sta.password));
+        }
+        esp_wifi_wps_disable();
+        s_wps = WPS_OK;
+        ESP_LOGI(TAG, "WPS: Zugangsdaten fuer %s erhalten", ssid);
+        if (net_home_set(ssid, pass) != ESP_OK) s_wps = WPS_FAILED;
+        memset(pass, 0, sizeof(pass));
+        break;
+    }
+    case WIFI_EVENT_STA_WPS_ER_TIMEOUT:
+    case WIFI_EVENT_STA_WPS_ER_FAILED:
+    case WIFI_EVENT_STA_WPS_ER_PBC_OVERLAP:
+        esp_wifi_wps_disable();
+        s_wps = id == WIFI_EVENT_STA_WPS_ER_TIMEOUT       ? WPS_TIMEOUT
+                : id == WIFI_EVENT_STA_WPS_ER_PBC_OVERLAP ? WPS_OVERLAP
+                                                          : WPS_FAILED;
+        ESP_LOGW(TAG, "WPS beendet: %s", s_wps);
+        s_backoff_ms = RECONNECT_MIN_MS;
+        connect_home();  // war schon ein Heim-WLAN gespeichert, wieder damit versuchen
+        break;
     case WIFI_EVENT_AP_STACONNECTED: {
         wifi_event_ap_staconnected_t *e = data;
         ESP_LOGI(TAG, "Geraet im Maschinen-WLAN: " MACSTR, MAC2STR(e->mac));
@@ -337,6 +379,33 @@ void net_home_ssid(char *out, size_t len)
     if (!s_temp_active) esp_wifi_get_config(WIFI_IF_STA, &cfg);
     snprintf(out, len, "%s", (char *)cfg.sta.ssid);
 }
+
+esp_err_t net_wps_start(void)
+{
+    if (s_wps == WPS_RUNNING) return ESP_OK;
+    esp_timer_stop(s_reconnect_timer);
+    esp_wifi_disconnect();
+    esp_wps_config_t cfg = WPS_CONFIG_INIT_DEFAULT(WPS_TYPE_PBC);
+    snprintf(cfg.factory_info.manufacturer, sizeof(cfg.factory_info.manufacturer), "Ruehrlink");
+    snprintf(cfg.factory_info.model_name, sizeof(cfg.factory_info.model_name), "Ruehrlink");
+    snprintf(cfg.factory_info.device_name, sizeof(cfg.factory_info.device_name), "%s", s_hostname);
+    // Laut esp_wps.h nur im Station-Modus; die Box läuft mit Maschinen-WLAN (AP+STA) – am Gerät geprüft, siehe
+    // feat-004. Scheitert das Einschalten, meldet rl-info „failed“.
+    esp_err_t err = esp_wifi_wps_enable(&cfg);
+    if (err == ESP_OK) err = esp_wifi_wps_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "WPS nicht gestartet: %s", esp_err_to_name(err));
+        esp_wifi_wps_disable();
+        s_wps = WPS_FAILED;
+        connect_home();
+        return err;
+    }
+    s_wps = WPS_RUNNING;
+    ESP_LOGI(TAG, "WPS laeuft - jetzt die WPS-Taste am Router druecken (2 min)");
+    return ESP_OK;
+}
+
+const char *net_wps_state(void) { return s_wps ? s_wps : "idle"; }
 
 esp_err_t net_home_set(const char *ssid, const char *password)
 {
