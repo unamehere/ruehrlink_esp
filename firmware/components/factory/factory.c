@@ -77,9 +77,16 @@ void factory_check_power_cycles(void)
 {
     uint8_t n = 0;
     nvs_handle_t h;
+    // Nur echtes Einstecken zählt. Abstürze, Watchdog, Software- und USB-Neustarts unterbrechen die Serie:
+    // sonst hält eine Absturzschleife (Neustart alle ~1 s) das für „5-mal kurz eingesteckt“ und löscht
+    // Heim-WLAN, Tokens und Maschinen-Kopplung (passiert am 30.11.2026 mit einem fehlerhaften Entwicklungsstand).
     if (nvs_open("factory", NVS_READONLY, &h) == ESP_OK) {
         nvs_get_u8(h, "quick", &n);
         nvs_close(h);
+    }
+    if (esp_reset_reason() != ESP_RST_POWERON) {
+        if (n) set_counter(0);  // nur schreiben, wenn nötig (Flash schonen)
+        return;
     }
     n++;
     if (n >= QUICK_BOOTS) {

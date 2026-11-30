@@ -8,6 +8,11 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 ## Unveröffentlicht
 
+### Behoben
+
+- Werksreset durch „5-mal kurz einstecken“ zählt nur noch echtes Einstecken. Bisher konnte eine Neustart-Schleife
+  nach einem Absturz die Box versehentlich auf Werkseinstellungen zurücksetzen (Heim-WLAN, Kopplungen weg).
+
 ## 0.6.1 – 27.11.2026
 
 Gleicher Stand wie die Testversion 0.6.1-rc.1.
