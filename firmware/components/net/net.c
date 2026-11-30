@@ -138,7 +138,7 @@ static void load_dev_overrides(char *home_ssid, size_t ssid_len, char *home_pass
 
 static void connect_home(void)
 {
-    if (s_home_paused || !net_home_configured()) return;
+    if (s_home_paused || s_wps == WPS_RUNNING || !net_home_configured()) return;
     esp_wifi_connect();
 }
 
@@ -171,21 +171,30 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         // Zugangsdaten vom Router: wie rl-wifi weiter (speichern, verbinden). Ohne Liste hat der Supplicant sie
         // schon in die Station-Konfiguration geschrieben.
         const wifi_event_sta_wps_er_success_t *e = data;
-        char ssid[33] = {0}, pass[65] = {0};
-        if (e && e->ap_cred_cnt > 0) {
+        esp_timer_stop(s_reconnect_timer);
+        s_backoff_ms = RECONNECT_MIN_MS;
+        s_last_reason = 0;  // alter Fehler (z. B. falsches Passwort vorher) gilt nicht mehr
+        esp_err_t err = ESP_OK;
+        if (e && e->ap_cred_cnt > 1) {
+            // Mehrere Netze (oft 2,4 + 5 GHz): erstes nehmen. Der C6 kann nur 2,4 GHz – passt es nicht, meldet
+            // rl-info not_found; am Gerät mit Dualband-Router prüfen (feat-004).
+            char ssid[33] = {0}, pass[65] = {0};
             memcpy(ssid, e->ap_cred[0].ssid, sizeof(e->ap_cred[0].ssid));
             memcpy(pass, e->ap_cred[0].passphrase, sizeof(e->ap_cred[0].passphrase));
+            esp_wifi_wps_disable();
+            err = net_home_set(ssid, pass);
+            memset(pass, 0, sizeof(pass));
         } else {
+            // Ein Netz: der Supplicant hat die Station schon konfiguriert (inkl. passender Sicherheit, z. B.
+            // WPA statt WPA2) und verbindet selbst – nicht noch einmal trennen/überschreiben.
             wifi_config_t cfg = {0};
             esp_wifi_get_config(WIFI_IF_STA, &cfg);
-            memcpy(ssid, cfg.sta.ssid, sizeof(cfg.sta.ssid));
-            memcpy(pass, cfg.sta.password, sizeof(cfg.sta.password));
+            memset(s_home_pass, 0, sizeof(s_home_pass));
+            memcpy(s_home_pass, cfg.sta.password, sizeof(cfg.sta.password));
+            esp_wifi_wps_disable();
         }
-        esp_wifi_wps_disable();
-        s_wps = WPS_OK;
-        ESP_LOGI(TAG, "WPS: Zugangsdaten fuer %s erhalten", ssid);
-        if (net_home_set(ssid, pass) != ESP_OK) s_wps = WPS_FAILED;
-        memset(pass, 0, sizeof(pass));
+        s_wps = err == ESP_OK ? WPS_OK : WPS_FAILED;
+        ESP_LOGI(TAG, "WPS: Zugangsdaten erhalten (%u Netz(e))", e ? e->ap_cred_cnt : 0);
         break;
     }
     case WIFI_EVENT_STA_WPS_ER_TIMEOUT:
@@ -383,14 +392,14 @@ void net_home_ssid(char *out, size_t len)
 esp_err_t net_wps_start(void)
 {
     if (s_wps == WPS_RUNNING) return ESP_OK;
+    s_wps = WPS_RUNNING;  // vor dem Trennen: das DISCONNECTED-Ereignis darf keinen Neuversuch planen
     esp_timer_stop(s_reconnect_timer);
     esp_wifi_disconnect();
     esp_wps_config_t cfg = WPS_CONFIG_INIT_DEFAULT(WPS_TYPE_PBC);
     snprintf(cfg.factory_info.manufacturer, sizeof(cfg.factory_info.manufacturer), "Ruehrlink");
     snprintf(cfg.factory_info.model_name, sizeof(cfg.factory_info.model_name), "Ruehrlink");
     snprintf(cfg.factory_info.device_name, sizeof(cfg.factory_info.device_name), "%s", s_hostname);
-    // Laut esp_wps.h nur im Station-Modus; die Box läuft mit Maschinen-WLAN (AP+STA) – am Gerät geprüft, siehe
-    // feat-004. Scheitert das Einschalten, meldet rl-info „failed“.
+    // AP+STA ist erlaubt (wps_check_wifi_mode lehnt nur AP und NULL ab); das Maschinen-WLAN läuft weiter.
     esp_err_t err = esp_wifi_wps_enable(&cfg);
     if (err == ESP_OK) err = esp_wifi_wps_start();
     if (err != ESP_OK) {
@@ -400,7 +409,6 @@ esp_err_t net_wps_start(void)
         connect_home();
         return err;
     }
-    s_wps = WPS_RUNNING;
     ESP_LOGI(TAG, "WPS laeuft - jetzt die WPS-Taste am Router druecken (2 min)");
     return ESP_OK;
 }
@@ -410,11 +418,11 @@ const char *net_wps_state(void) { return s_wps ? s_wps : "idle"; }
 esp_err_t net_home_set(const char *ssid, const char *password)
 {
     wifi_config_t cfg = {0};
-    if (strlen(ssid) >= sizeof(cfg.sta.ssid) || strlen(password) >= sizeof(cfg.sta.password)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    strcpy((char *)cfg.sta.ssid, ssid);
-    strcpy((char *)cfg.sta.password, password);
+    size_t ls = strnlen(ssid, sizeof(cfg.sta.ssid) + 1), lp = strnlen(password, sizeof(cfg.sta.password) + 1);
+    // SSID bis 32 Byte, Passwort bis 63 Zeichen bzw. 64 Hex-Zeichen (PSK) – ohne abschließende Null erlaubt.
+    if (ls == 0 || ls > sizeof(cfg.sta.ssid) || lp > sizeof(cfg.sta.password)) return ESP_ERR_INVALID_ARG;
+    memcpy(cfg.sta.ssid, ssid, ls);
+    memcpy(cfg.sta.password, password, lp);
     snprintf(s_home_pass, sizeof(s_home_pass), "%s", password);
     cfg.sta.threshold.authmode = password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     cfg.sta.pmf_cfg.capable = true;
