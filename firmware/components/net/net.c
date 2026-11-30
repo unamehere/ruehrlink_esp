@@ -182,6 +182,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             memcpy(ssid, e->ap_cred[0].ssid, sizeof(e->ap_cred[0].ssid));
             memcpy(pass, e->ap_cred[0].passphrase, sizeof(e->ap_cred[0].passphrase));
             esp_wifi_wps_disable();
+            s_wps = WPS_OK;  // vor net_home_set: connect_home verbindet sonst nicht (WPS-Sperre)
             err = net_home_set(ssid, pass);
             memset(pass, 0, sizeof(pass));
         } else {
@@ -195,6 +196,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         }
         s_wps = err == ESP_OK ? WPS_OK : WPS_FAILED;
         ESP_LOGI(TAG, "WPS: Zugangsdaten erhalten (%u Netz(e))", e ? e->ap_cred_cnt : 0);
+        // Der Supplicant verbindet schon vor diesem Ereignis (1 s Verzögerung); scheiterte das in der Zwischenzeit,
+        // wurde DISCONNECTED wegen der WPS-Sperre ignoriert – dann jetzt selbst neu versuchen.
+        if (err == ESP_OK && !s_home_connected) connect_home();
         break;
     }
     case WIFI_EVENT_STA_WPS_ER_TIMEOUT:
@@ -386,7 +390,7 @@ void net_home_ssid(char *out, size_t len)
 {
     wifi_config_t cfg = s_temp_active ? s_home_saved : (wifi_config_t){0};
     if (!s_temp_active) esp_wifi_get_config(WIFI_IF_STA, &cfg);
-    snprintf(out, len, "%s", (char *)cfg.sta.ssid);
+    snprintf(out, len, "%.32s", (char *)cfg.sta.ssid);  // SSID kann 32 Byte ohne Null sein
 }
 
 esp_err_t net_wps_start(void)
