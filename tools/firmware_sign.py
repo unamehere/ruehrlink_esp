@@ -35,7 +35,10 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 REPO = Path(__file__).resolve().parent.parent
 PUBKEY_H = REPO / "firmware/components/update/signing_pubkey.h"
 DEFAULT_BIN = REPO / "firmware/.pio/build/ruehrlink/firmware.bin"
-API_VERSION = 1  # wie "api" in GET /api/v1/info
+# "api" im Manifest = ÄLTESTE API, die diese Firmware noch spricht – nicht die neueste. Apps installieren nur
+# Pakete, deren "api" sie kennen: Firmware 0.7 meldet api 2, spricht API 1 aber weiter; mit "api": 2 im Paket
+# könnte eine App 0.6 das Update auf 0.7 gar nicht einspielen (feat-001). Erst erhöhen, wenn API 1 wegfällt.
+API_VERSION = 1
 
 
 def key_path() -> Path:

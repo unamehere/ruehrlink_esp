@@ -15,6 +15,7 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
+#include "esp_https_server.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
@@ -24,6 +25,7 @@
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "nvs.h"
 
 #include "appliance.h"
 #include "auth.h"
@@ -33,6 +35,7 @@
 #include "recipes.h"
 #include "sequencer.h"
 #include "storage.h"
+#include "tls_cert.h"
 #include "update.h"
 
 static const char *TAG = "api";
@@ -42,8 +45,11 @@ static const char *TAG = "api";
 
 // App-API (docs/api.md): innerhalb einer Hauptversion nur additive Änderungen.
 // Bruch → API_VERSION + 1 und die alte Version noch mindestens ein Jahr in API_SUPPORTED mitführen.
-#define API_VERSION 1
-static const int API_SUPPORTED[] = {1};
+// API 2 = Endpunkte von API 1, aber nur noch über TLS (Port 8443, feat-001). Über TLS und auf Port 80 vor der
+// Umstellung meldet die Box [1, 2] (App 0.6 kennt 1, App 0.7 kennt 2); nach der Umstellung auf Port 80 nur [2] –
+// dann zeigt eine App 0.6 „App zu alt“. Die Endpunkte von API 1 bleiben erhalten (Regel in docs/updates.md).
+#define API_VERSION 2
+static const int API_SUPPORTED[] = {1, 2};
 
 // Was diese Firmware kann; die App schaltet Funktionen danach frei. Einträge nur hinzufügen,
 // innerhalb einer API_VERSION nie entfernen oder umbenennen.
@@ -63,9 +69,15 @@ static const char *const FEATURES[] = {
     "reset.wipe",       // POST /reset {"wipe":true}: zusätzlich Rezepte, Fotos, Protokolle löschen
     "ota",              // POST /ota
     "diag",             // GET /diag
+    "tls",              // Port 8443, GET /tls; nach der ersten TLS-Anmeldung Port 80 nur noch /info
 };
 
-static httpd_handle_t s_server;
+static httpd_handle_t s_server;      // Port 80, unverschlüsselt (Apps bis 0.6, Übergang)
+static httpd_handle_t s_tls_server;  // Port 8443, TLS mit eigenem Zertifikat der Box
+
+#define TLS_PORT      8443
+static bool s_tls_only;  // NVS tls/only: gesetzt bei der ersten angemeldeten Anfrage über TLS
+#define TLS_CLIENTS   4  // 3 Handys + 1 Reserve; Messung siehe docs/architektur.md
 
 // ---------------------------------------------------------------------------
 // Hilfen
@@ -89,11 +101,61 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *ms
     return send_json(req, status, o);
 }
 
+static bool is_tls(httpd_req_t *req) { return s_tls_server && req->handle == s_tls_server; }
+
+static void close_plain_ws(void *arg)
+{
+    size_t n = MAX_CLIENTS;
+    int fds[MAX_CLIENTS];
+    if (httpd_get_client_list(s_server, &n, fds) != ESP_OK) return;
+    for (size_t i = 0; i < n; i++) {
+        if (httpd_ws_get_fd_info(s_server, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) httpd_sess_trigger_close(s_server, fds[i]);
+    }
+}
+
+static void tls_only_set(void)
+{
+    s_tls_only = true;
+    httpd_queue_work(s_server, close_plain_ws, NULL);  // im Task des Port-80-Servers (siehe broadcast)
+    nvs_handle_t h;
+    if (nvs_open("tls", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "only", 1);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGW(TAG, "Erste Anmeldung ueber TLS - Port 80 beantwortet ab jetzt nur noch /info");
+}
+
+// Port 80 nach der Umstellung: alles außer /info abweisen (App ≥ 0.7 spricht nur noch TLS).
+static bool local_is_ap(int sockfd);
+
+// Maschinen-WLAN: auf Port 80 schließt on_open die Verbindung. Auf 8443 ruft esp_https_server open_fn erst nach
+// dem Handshake und ignoriert den Rückgabewert – deshalb hier zusätzlich je Anfrage prüfen.
+static bool from_machine_ap(httpd_req_t *req)
+{
+    if (!local_is_ap(httpd_req_to_sockfd(req))) return false;
+    httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    send_error(req, "403 Forbidden", "network");
+    return true;
+}
+
+static bool plain_blocked(httpd_req_t *req)
+{
+    if (from_machine_ap(req)) return true;
+    if (!s_tls_only || is_tls(req)) return false;
+    send_error(req, "403 Forbidden", "tls");
+    return true;
+}
+
 static bool authorized(httpd_req_t *req)
 {
+    if (plain_blocked(req)) return false;
     char hdr[48];
     if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) == ESP_OK && auth_check(hdr)) {
-        update_confirm();  // erste erfolgreiche Anfrage nach einem Update → neue Firmware ist gut
+        // Erste erfolgreiche Anfrage nach einem Update → neue Firmware ist gut. Muss über beide Server laufen,
+        // sonst springt die Box nach einem OTA zurück, wenn nur eine App 0.6 (Port 80) oder 0.7 (TLS) da ist.
+        update_confirm();
+        if (is_tls(req) && !s_tls_only) tls_only_set();
         return true;
     }
     send_error(req, "401 Unauthorized", "token");
@@ -183,20 +245,46 @@ static cJSON *seq_json(const sequencer_info_t *i)
 // ---------------------------------------------------------------------------
 // WebSocket: Ereignisse an alle verbundenen Apps
 
-static void broadcast_work(void *arg)
+static void broadcast_to(httpd_handle_t hd, const char *msg)
 {
-    char *msg = arg;
+    if (!hd) return;
     size_t n = MAX_CLIENTS;
     int fds[MAX_CLIENTS];
-    if (httpd_get_client_list(s_server, &n, fds) == ESP_OK) {
-        httpd_ws_frame_t f = {.type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)msg, .len = strlen(msg)};
-        for (size_t i = 0; i < n; i++) {
-            if (httpd_ws_get_fd_info(s_server, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
-                httpd_ws_send_frame_async(s_server, fds[i], &f);
-            }
-        }
+    if (httpd_get_client_list(hd, &n, fds) != ESP_OK) return;
+    httpd_ws_frame_t f = {.type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)msg, .len = strlen(msg)};
+    for (size_t i = 0; i < n; i++) {
+        if (httpd_ws_get_fd_info(hd, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) httpd_ws_send_frame_async(hd, fds[i], &f);
     }
-    free(msg);
+}
+
+// Je Server ein eigener Work-Eintrag: httpd_ws_send_frame_async schreibt direkt im aufrufenden Task auf den
+// Socket – vom Task des anderen Servers aus liefe mbedtls_ssl_write parallel zu dessen Lesen/Schließen
+// (Review feat-001, httpd_ws.c in IDF 6.1).
+typedef struct {
+    httpd_handle_t hd;
+    char msg[];
+} bcast_t;
+
+static void broadcast_work(void *arg)
+{
+    bcast_t *b = arg;
+    broadcast_to(b->hd, b->msg);
+    free(b);
+}
+
+static bool broadcast_queue(httpd_handle_t hd, const char *s)
+{
+    if (!hd) return true;
+    size_t n = strlen(s) + 1;
+    bcast_t *b = malloc(sizeof(bcast_t) + n);
+    if (!b) return false;
+    b->hd = hd;
+    memcpy(b->msg, s, n);
+    if (httpd_queue_work(hd, broadcast_work, b) != ESP_OK) {
+        free(b);
+        return false;
+    }
+    return true;
 }
 
 static void broadcast(const char *type, cJSON *data)
@@ -207,8 +295,12 @@ static void broadcast(const char *type, cJSON *data)
     char *s = cJSON_PrintUnformatted(m);
     cJSON_Delete(m);
     if (!s && strcmp(type, "weight") != 0) ESP_LOGW(TAG, "WS: %s nicht verteilt (kein RAM)", type);
-    if (s && httpd_queue_work(s_server, broadcast_work, s) != ESP_OK) {
-        free(s);
+    if (!s) return;
+    // Nach der Umstellung bekommt Port 80 nichts mehr (Live-Daten nur noch verschlüsselt).
+    bool ok = broadcast_queue(s_tls_only ? NULL : s_server, s);
+    ok = broadcast_queue(s_tls_server, s) && ok;
+    free(s);
+    if (!ok) {
         // Waage-Nachrichten kommen oft – Verluste dort nur selten melden, alles andere immer (F26)
         static uint32_t dropped;
         if (strcmp(type, "weight") != 0 || (dropped++ % 50) == 0) ESP_LOGW(TAG, "WS: %s nicht verteilt", type);
@@ -259,6 +351,12 @@ static void on_sequencer_event(void *arg, esp_event_base_t base, int32_t id, voi
 // Token als ?token=… schon beim Handshake prüfen
 static esp_err_t ws_pre_handshake(httpd_req_t *req)
 {
+    if (local_is_ap(httpd_req_to_sockfd(req))) return ESP_FAIL;
+    if (s_tls_only && !is_tls(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_sendstr(req, "tls");
+        return ESP_FAIL;
+    }
     char q[64], tok[40];
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
         httpd_query_key_value(q, "token", tok, sizeof(tok)) == ESP_OK && auth_check(tok)) {
@@ -286,6 +384,19 @@ static esp_err_t ws_handler(httpd_req_t *req)
 
 static esp_err_t h_info(httpd_req_t *req)
 {
+    if (s_tls_only && !is_tls(req)) {
+        // Nur so viel, dass eine App 0.6 (kennt api 1) „App zu alt“ zeigt – ohne Anmeldung, nichts Vertrauliches.
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "id", net_device_id());
+        cJSON_AddStringToObject(o, "name", "Rührlink");
+        cJSON_AddStringToObject(o, "fw", "");  // Version nicht ohne Anmeldung verraten; Feld bleibt für App 0.6
+        cJSON_AddNumberToObject(o, "api", API_VERSION);
+        cJSON *sup = cJSON_AddArrayToObject(o, "apiSupported");
+        cJSON_AddItemToArray(sup, cJSON_CreateNumber(API_VERSION));
+        cJSON *feat = cJSON_AddArrayToObject(o, "features");
+        cJSON_AddItemToArray(feat, cJSON_CreateString("tls"));
+        return send_json(req, "200 OK", o);
+    }
     if (!authorized(req)) return ESP_OK;
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "id", net_device_id());
@@ -904,6 +1015,8 @@ static esp_err_t h_ota(httpd_req_t *req)
     return send_json(req, "202 Accepted", cJSON_CreateObject());
 }
 
+static void tls_reset(bool wipe);
+
 static esp_err_t h_reset(httpd_req_t *req)
 {
     if (!authorized(req)) return ESP_OK;
@@ -915,6 +1028,7 @@ static esp_err_t h_reset(httpd_req_t *req)
         cJSON_Delete(b);
     }
     ESP_LOGW(TAG, "Werksreset aus der App%s", wipe ? " - alles loeschen" : "");
+    tls_reset(wipe);
     if (wipe) factory_wipe_later(500);
     else factory_reset_later(500);
     return send_json(req, "202 Accepted", cJSON_CreateObject());
@@ -1070,6 +1184,7 @@ static esp_err_t h_diag(httpd_req_t *req)
 
 static esp_err_t h_pair(httpd_req_t *req)
 {
+    if (plain_blocked(req)) return ESP_OK;
     cJSON *b = req->content_len ? read_body(req) : cJSON_CreateObject();
     if (!b) return ESP_OK;
     char id[24], token[40];
@@ -1078,6 +1193,8 @@ static esp_err_t h_pair(httpd_req_t *req)
     cJSON *o = cJSON_CreateObject();
     if (r == AUTH_PAIR_TOKEN) {
         cJSON_AddStringToObject(o, "token", token);
+        cJSON_AddNumberToObject(o, "tlsPort", TLS_PORT);  // neue Kopplung kennt den Abdruck gleich
+        cJSON_AddStringToObject(o, "tlsSha256", tls_cert_fingerprint());
         return send_json(req, "200 OK", o);
     }
     if (r == AUTH_PAIR_BUSY) {
@@ -1136,27 +1253,15 @@ static esp_err_t on_open(httpd_handle_t hd, int sockfd)
 {
     if (local_is_ap(sockfd)) {
         ESP_LOGW(TAG, "Verbindung ueber das Maschinen-WLAN abgelehnt");
+        if (hd == s_tls_server) httpd_sess_trigger_close(hd, sockfd);  // Rückgabewert zählt dort nicht
         return ESP_FAIL;
     }
     return ESP_OK;
 }
 
-esp_err_t api_start(void)
+// Beide Server (Port 80 und 8443) haben dieselben Endpunkte; die Sperre nach der Umstellung steckt in den Handlern.
+static void register_uris(httpd_handle_t hd)
 {
-    auth_init(on_pair_request);
-
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_open_sockets = MAX_CLIENTS - 1;
-    cfg.lru_purge_enable = true;
-    cfg.max_uri_handlers = 32;  // Waage, Rezepte, Fotos
-    cfg.uri_match_fn = httpd_uri_match_wildcard;  // /recipes/{id}, /media/{sha256}
-    cfg.stack_size = 8192;  // Signaturprüfung beim Update
-    cfg.open_fn = on_open;  // nur Heim-WLAN
-    esp_err_t err = httpd_start(&s_server, &cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HTTP-Server: %s", esp_err_to_name(err));
-        return err;
-    }
     const httpd_uri_t uris[] = {
         {.uri = "/api/v1/info", .method = HTTP_GET, .handler = h_info},
         {.uri = "/api/v1/state", .method = HTTP_GET, .handler = h_state},
@@ -1185,10 +1290,124 @@ esp_err_t api_start(void)
         {.uri = "/api/v1/ws", .method = HTTP_GET, .handler = ws_handler, .is_websocket = true,
          .ws_pre_handshake_cb = ws_pre_handshake},
     };
-    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(s_server, &uris[i]);
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(hd, &uris[i]);
+}
+
+// GET /tls – nur über TLS registriert: Port und Fingerabdruck, damit die App das beim ersten Kontakt gemerkte
+// Zertifikat gegenprüfen kann, bevor sie es speichert.
+static esp_err_t h_tls(httpd_req_t *req)
+{
+    if (!tls_cert_fingerprint()[0]) return send_error(req, "503 Service Unavailable", "tls");
+    if (!authorized(req)) return ESP_OK;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "port", TLS_PORT);
+    cJSON_AddStringToObject(o, "sha256", tls_cert_fingerprint());
+    return send_json(req, "200 OK", o);
+}
+
+int api_tls_port(void) { return TLS_PORT; }
+const char *api_tls_fingerprint(void) { return tls_cert_fingerprint(); }
+
+static void tls_only_load(void)
+{
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open("tls", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "only", &v);
+        nvs_close(h);
+    }
+    s_tls_only = v == 1;
+    if (s_tls_only) ESP_LOGI(TAG, "Nur verschluesselt: Port 80 beantwortet nur /info");
+}
+
+// Werksreset: Umstellung zurücknehmen; „alles löschen“ erneuert auch Schlüssel und Zertifikat (Tokens sind ohnehin weg).
+static void tls_reset(bool wipe)
+{
+    nvs_handle_t h;
+    if (nvs_open("tls", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, "only");
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    if (wipe) tls_cert_erase();
+}
+
+// Verschlüsselte App-API auf Port 8443 (feat-001). Port 443 gehört dem Kenwood-Server, ctrl_port 32770 auch.
+static esp_err_t tls_start(void)
+{
+    const char *cert, *key;
+    size_t cert_len, key_len;
+    esp_err_t err = tls_cert_load_or_create(net_device_id(), &cert, &cert_len, &key, &key_len);
+    if (err != ESP_OK) return err;
+
+    httpd_ssl_config_t cfg = HTTPD_SSL_CONFIG_DEFAULT();
+    cfg.servercert = (const uint8_t *)cert;  // bleibt bis zum Neustart im RAM (wird pro Verbindung gelesen)
+    cfg.servercert_len = cert_len;
+    cfg.prvtkey_pem = (const uint8_t *)key;
+    cfg.prvtkey_len = key_len;
+    cfg.port_secure = TLS_PORT;
+    cfg.httpd.ctrl_port = 32771;
+    cfg.httpd.max_open_sockets = TLS_CLIENTS;
+    cfg.httpd.lru_purge_enable = true;
+    cfg.httpd.max_uri_handlers = 32;
+    cfg.httpd.uri_match_fn = httpd_uri_match_wildcard;
+    cfg.httpd.stack_size = 8192;
+    cfg.httpd.open_fn = on_open;  // nur Heim-WLAN
+    err = httpd_ssl_start(&s_tls_server, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "TLS-Server: %s", esp_err_to_name(err));
+        return err;
+    }
+    register_uris(s_tls_server);
+    const httpd_uri_t tls_uri = {.uri = "/api/v1/tls", .method = HTTP_GET, .handler = h_tls};
+    httpd_register_uri_handler(s_tls_server, &tls_uri);
+    // Zusätzliches TXT-Feld; der SRV-Port im mDNS bleibt 80 – eine App 0.6 übernimmt ihn und spräche sonst
+    // HTTP auf den TLS-Port.
+    net_mdns_set_txt("tls", "8443");
+    ESP_LOGI(TAG, "Verschluesselte App-API auf Port %d bereit", TLS_PORT);
+    return ESP_OK;
+}
+
+static void tls_start_task(void *arg)
+{
+    if (tls_start() != ESP_OK || !tls_cert_fingerprint()[0]) {
+        ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar");
+        // Ohne TLS-Server darf Port 80 nicht gesperrt bleiben – sonst kommt keine App mehr an die Box.
+        if (s_tls_only) {
+            s_tls_only = false;
+            ESP_LOGW(TAG, "Nur-verschluesselt fuer diesen Start aufgehoben");
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+esp_err_t api_start(void)
+{
+    auth_init(on_pair_request);
+    tls_only_load();
+
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.max_open_sockets = MAX_CLIENTS - 1;
+    cfg.lru_purge_enable = true;
+    cfg.max_uri_handlers = 32;  // Waage, Rezepte, Fotos
+    cfg.uri_match_fn = httpd_uri_match_wildcard;  // /recipes/{id}, /media/{sha256}
+    cfg.stack_size = 8192;  // Signaturprüfung beim Update
+    cfg.open_fn = on_open;  // nur Heim-WLAN
+    esp_err_t err = httpd_start(&s_server, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP-Server: %s", esp_err_to_name(err));
+        return err;
+    }
+    register_uris(s_server);
 
     esp_event_handler_register(APPLIANCE_EVENT, ESP_EVENT_ANY_ID, on_appliance_event, NULL);
     esp_event_handler_register(SEQUENCER_EVENT, ESP_EVENT_ANY_ID, on_sequencer_event, NULL);
     ESP_LOGI(TAG, "App-API auf Port 80 bereit");
+
+    // Schlüssel erzeugen/Zertifikat signieren braucht mehr Stapel als der main-Task hat (4 KB → Stack
+    // protection fault). Eigener kurzer Task, der sich danach beendet; Port 80 läuft schon.
+    if (xTaskCreate(tls_start_task, "tls_init", 10240, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar (kein RAM fuer Start-Task)");
+    }
     return ESP_OK;
 }

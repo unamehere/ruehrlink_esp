@@ -32,7 +32,9 @@ CONFIG_MDNS_PREDEF_NETIF_ETH=n
 
 # App-API: Token schon beim WebSocket-Handshake pruefen; genug Sockets fuer Maschine + Apps
 CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT=y
-CONFIG_LWIP_MAX_SOCKETS=16
+# 24 statt 16: drei Server (80, 443 Maschine, 8443 TLS) mit je Listen- und Steuer-Socket, DNS, mDNS,
+# Maschine und mehrere Apps – mit 16 lehnte die Box neue Verbindungen ab (accept errno 23, 30.11.2026).
+CONFIG_LWIP_MAX_SOCKETS=24
 
 # TLS-Puffer nur bei Bedarf anlegen und nach dem Handshake verkleinern (spart pro Verbindung ~15-20 KB,
 # wichtig ohne PSRAM). Achtung: DYNAMIC_FREE_CA_CERT gibt die CA-Kette nach jedem Handshake frei –
@@ -41,3 +43,9 @@ CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
 CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y
+
+# Eigenes Zertifikat pro Box für die verschlüsselte App-API (feat-001, components/api/tls_cert.c)
+CONFIG_MBEDTLS_X509_CREATE_C=y
+CONFIG_MBEDTLS_X509_CRT_WRITE_C=y
+CONFIG_MBEDTLS_PK_WRITE_C=y
+CONFIG_MBEDTLS_PEM_WRITE_C=y
