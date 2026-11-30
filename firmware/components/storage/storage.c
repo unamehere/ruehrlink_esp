@@ -133,11 +133,24 @@ static void ensure_lib_id(void)
     }
     free(old);
     if (s_lib[0]) return;
+    // Nur anlegen, wenn die Datei wirklich fehlt. Ist sie da, aber gerade nicht lesbar, keine neue Kennung
+    // erfinden – sonst hielte die App das für einen Kartentausch. Ohne Kennung gilt das alte Verhalten (rev).
+    struct stat st;
+    if (stat(LIB_FILE, &st) == 0) {
+        ESP_LOGW(TAG, "Speicherkennung nicht lesbar - melde keine");
+        return;
+    }
+    char neu[33];
     uint8_t r[16];
     esp_fill_random(r, sizeof(r));
-    for (int i = 0; i < 16; i++) snprintf(&s_lib[i * 2], 3, "%02x", r[i]);
-    if (storage_write(LIB_FILE, s_lib, 32) != ESP_OK) ESP_LOGE(TAG, "Speicherkennung nicht geschrieben");
-    else ESP_LOGI(TAG, "neue Speicherkennung %.8s...", s_lib);
+    for (int i = 0; i < 16; i++) snprintf(&neu[i * 2], 3, "%02x", r[i]);
+    if (storage_write(LIB_FILE, neu, 32) != ESP_OK) {
+        // Nicht gespeichert (voll/defekt): nicht melden, sonst gäbe es bei jedem Start eine andere Kennung.
+        ESP_LOGE(TAG, "Speicherkennung nicht geschrieben - melde keine");
+        return;
+    }
+    memcpy(s_lib, neu, sizeof(neu));
+    ESP_LOGI(TAG, "neue Speicherkennung %.8s...", s_lib);
 }
 
 // --- einmaliges Kopieren Flash → leere Karte ----------------------------------------------
