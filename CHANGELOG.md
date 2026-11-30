@@ -8,6 +8,17 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 ## Unveröffentlicht
 
+### Sicherheit
+
+- **Verschlüsselte Verbindung zur App** (Port 8443): Jede Box hat ein eigenes Zertifikat, die App prüft genau
+  dieses. Zugangsschlüssel und Befehle gehen nicht mehr im Klartext durchs WLAN.
+- Sobald sich eine App 0.7 verschlüsselt angemeldet hat, beantwortet die Box unverschlüsselt nur noch die
+  Versionsabfrage – ältere Apps zeigen dann „App aktualisieren“. Gekoppelte Handys müssen nicht neu koppeln.
+
+### Geändert
+
+- App-API Version 2 (= API 1 über TLS), Fähigkeit `tls`, mDNS-Feld `tls=8443`.
+
 ### Behoben
 
 - Werksreset durch „5-mal kurz einstecken“ zählt nur noch echtes Einstecken. Bisher konnte eine Neustart-Schleife

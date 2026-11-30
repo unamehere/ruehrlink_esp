@@ -8,7 +8,29 @@ entwickelt. Änderungen hier zuerst, dann im Code.
 ## Finden
 
 - mDNS-Dienst `_ruehrlink._tcp`, Port 80
-- TXT-Records: `id=<geräte-id>`, `fw=<version>`, `api=1`, `name=<anzeigename>`
+- TXT-Records: `id=<geräte-id>`, `fw=<version>`, `api=1`, `name=<anzeigename>`, ab 0.7 `tls=8443`
+  (der SRV-Port bleibt 80 – Apps bis 0.6 übernehmen ihn)
+
+## Verschlüsselung (ab Firmware 0.7, `api` 2, Fähigkeit `tls`)
+
+- Jede Box hat ein eigenes Schlüsselpaar und ein selbstsigniertes Zertifikat (ECDSA P-256), erzeugt beim
+  ersten Start. Die App vertraut keiner Zertifizierungsstelle, sondern genau diesem Zertifikat:
+  **Fingerabdruck = SHA-256 über das Zertifikat (DER), 64 Hex-Zeichen**.
+- Alle Endpunkte und der WebSocket gibt es zusätzlich verschlüsselt auf **Port 8443** (`https://`, `wss://`).
+- Die App erfährt den Fingerabdruck
+  - bei der Bluetooth-Kopplung im Endpunkt `rl-token`: `{"token":"…","tlsPort":8443,"tlsSha256":"…"}`,
+  - bei der Kopplung über WLAN in der Antwort von `POST /api/v1/pair` (gleiche Felder) – die App koppelt
+    dabei schon über 8443 und hält das beim ersten Kontakt gezeigte Zertifikat fest,
+  - als schon gekoppelte App: verschlüsselt mit 8443 verbinden, Zertifikat merken, dann über diese Verbindung
+    `GET /api/v1/tls` → `{"port":8443,"sha256":"…"}` (nur über TLS, mit Token); erst wenn beides übereinstimmt,
+    speichert die App den Abdruck. Ab dann nur noch TLS, kein Rückfall auf Port 80.
+- **Umstellung:** Die erste angemeldete Anfrage über TLS schaltet die Box auf „nur verschlüsselt“. Danach
+  beantwortet Port 80 nur noch `GET /api/v1/info` – ohne Anmeldung und nur mit `id`, `name`, `fw`, `api: 2`,
+  `apiSupported: [2]`, `features: ["tls"]` (eine App, die nur `api` 1 kennt, zeigt damit „App zu alt“).
+  Alles andere auf Port 80: `403 {"error":"tls"}`, WebSocket abgelehnt. Ein Werksreset nimmt die Umstellung
+  zurück; „alles löschen“ erzeugt zusätzlich ein neues Zertifikat (neuer Fingerabdruck).
+- `api` 2 heißt nur „Transport TLS“; die Endpunkte sind die von `api` 1. Über TLS meldet die Box
+  `apiSupported: [1, 2]`.
 
 ## Koppeln & Anmelden
 
