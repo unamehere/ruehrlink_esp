@@ -103,9 +103,20 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *ms
 
 static bool is_tls(httpd_req_t *req) { return s_tls_server && req->handle == s_tls_server; }
 
+static void close_plain_ws(void *arg)
+{
+    size_t n = MAX_CLIENTS;
+    int fds[MAX_CLIENTS];
+    if (httpd_get_client_list(s_server, &n, fds) != ESP_OK) return;
+    for (size_t i = 0; i < n; i++) {
+        if (httpd_ws_get_fd_info(s_server, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) httpd_sess_trigger_close(s_server, fds[i]);
+    }
+}
+
 static void tls_only_set(void)
 {
     s_tls_only = true;
+    httpd_queue_work(s_server, close_plain_ws, NULL);  // im Task des Port-80-Servers (siehe broadcast)
     nvs_handle_t h;
     if (nvs_open("tls", NVS_READWRITE, &h) == ESP_OK) {
         nvs_set_u8(h, "only", 1);
@@ -116,8 +127,21 @@ static void tls_only_set(void)
 }
 
 // Port 80 nach der Umstellung: alles außer /info abweisen (App ≥ 0.7 spricht nur noch TLS).
+static bool local_is_ap(int sockfd);
+
+// Maschinen-WLAN: auf Port 80 schließt on_open die Verbindung. Auf 8443 ruft esp_https_server open_fn erst nach
+// dem Handshake und ignoriert den Rückgabewert – deshalb hier zusätzlich je Anfrage prüfen.
+static bool from_machine_ap(httpd_req_t *req)
+{
+    if (!local_is_ap(httpd_req_to_sockfd(req))) return false;
+    httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
+    send_error(req, "403 Forbidden", "network");
+    return true;
+}
+
 static bool plain_blocked(httpd_req_t *req)
 {
+    if (from_machine_ap(req)) return true;
     if (!s_tls_only || is_tls(req)) return false;
     send_error(req, "403 Forbidden", "tls");
     return true;
@@ -233,14 +257,34 @@ static void broadcast_to(httpd_handle_t hd, const char *msg)
     }
 }
 
-// Läuft im Task des Port-80-Servers; httpd_ws_send_frame_async ist auch für den TLS-Server von dort erlaubt
-// (er stellt den Versand in dessen eigene Warteschlange).
+// Je Server ein eigener Work-Eintrag: httpd_ws_send_frame_async schreibt direkt im aufrufenden Task auf den
+// Socket – vom Task des anderen Servers aus liefe mbedtls_ssl_write parallel zu dessen Lesen/Schließen
+// (Review feat-001, httpd_ws.c in IDF 6.1).
+typedef struct {
+    httpd_handle_t hd;
+    char msg[];
+} bcast_t;
+
 static void broadcast_work(void *arg)
 {
-    char *msg = arg;
-    broadcast_to(s_server, msg);
-    broadcast_to(s_tls_server, msg);
-    free(msg);
+    bcast_t *b = arg;
+    broadcast_to(b->hd, b->msg);
+    free(b);
+}
+
+static bool broadcast_queue(httpd_handle_t hd, const char *s)
+{
+    if (!hd) return true;
+    size_t n = strlen(s) + 1;
+    bcast_t *b = malloc(sizeof(bcast_t) + n);
+    if (!b) return false;
+    b->hd = hd;
+    memcpy(b->msg, s, n);
+    if (httpd_queue_work(hd, broadcast_work, b) != ESP_OK) {
+        free(b);
+        return false;
+    }
+    return true;
 }
 
 static void broadcast(const char *type, cJSON *data)
@@ -251,8 +295,12 @@ static void broadcast(const char *type, cJSON *data)
     char *s = cJSON_PrintUnformatted(m);
     cJSON_Delete(m);
     if (!s && strcmp(type, "weight") != 0) ESP_LOGW(TAG, "WS: %s nicht verteilt (kein RAM)", type);
-    if (s && httpd_queue_work(s_server, broadcast_work, s) != ESP_OK) {
-        free(s);
+    if (!s) return;
+    // Nach der Umstellung bekommt Port 80 nichts mehr (Live-Daten nur noch verschlüsselt).
+    bool ok = broadcast_queue(s_tls_only ? NULL : s_server, s);
+    ok = broadcast_queue(s_tls_server, s) && ok;
+    free(s);
+    if (!ok) {
         // Waage-Nachrichten kommen oft – Verluste dort nur selten melden, alles andere immer (F26)
         static uint32_t dropped;
         if (strcmp(type, "weight") != 0 || (dropped++ % 50) == 0) ESP_LOGW(TAG, "WS: %s nicht verteilt", type);
@@ -303,6 +351,7 @@ static void on_sequencer_event(void *arg, esp_event_base_t base, int32_t id, voi
 // Token als ?token=… schon beim Handshake prüfen
 static esp_err_t ws_pre_handshake(httpd_req_t *req)
 {
+    if (local_is_ap(httpd_req_to_sockfd(req))) return ESP_FAIL;
     if (s_tls_only && !is_tls(req)) {
         httpd_resp_set_status(req, "403 Forbidden");
         httpd_resp_sendstr(req, "tls");
@@ -340,7 +389,7 @@ static esp_err_t h_info(httpd_req_t *req)
         cJSON *o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "id", net_device_id());
         cJSON_AddStringToObject(o, "name", "Rührlink");
-        cJSON_AddStringToObject(o, "fw", esp_app_get_description()->version);
+        cJSON_AddStringToObject(o, "fw", "");  // Version nicht ohne Anmeldung verraten; Feld bleibt für App 0.6
         cJSON_AddNumberToObject(o, "api", API_VERSION);
         cJSON *sup = cJSON_AddArrayToObject(o, "apiSupported");
         cJSON_AddItemToArray(sup, cJSON_CreateNumber(API_VERSION));
@@ -1204,6 +1253,7 @@ static esp_err_t on_open(httpd_handle_t hd, int sockfd)
 {
     if (local_is_ap(sockfd)) {
         ESP_LOGW(TAG, "Verbindung ueber das Maschinen-WLAN abgelehnt");
+        if (hd == s_tls_server) httpd_sess_trigger_close(hd, sockfd);  // Rückgabewert zählt dort nicht
         return ESP_FAIL;
     }
     return ESP_OK;
@@ -1247,6 +1297,7 @@ static void register_uris(httpd_handle_t hd)
 // Zertifikat gegenprüfen kann, bevor sie es speichert.
 static esp_err_t h_tls(httpd_req_t *req)
 {
+    if (!tls_cert_fingerprint()[0]) return send_error(req, "503 Service Unavailable", "tls");
     if (!authorized(req)) return ESP_OK;
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "port", TLS_PORT);
@@ -1319,7 +1370,14 @@ static esp_err_t tls_start(void)
 
 static void tls_start_task(void *arg)
 {
-    if (tls_start() != ESP_OK) ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar");
+    if (tls_start() != ESP_OK || !tls_cert_fingerprint()[0]) {
+        ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar");
+        // Ohne TLS-Server darf Port 80 nicht gesperrt bleiben – sonst kommt keine App mehr an die Box.
+        if (s_tls_only) {
+            s_tls_only = false;
+            ESP_LOGW(TAG, "Nur-verschluesselt fuer diesen Start aufgehoben");
+        }
+    }
     vTaskDelete(NULL);
 }
 

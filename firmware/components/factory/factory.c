@@ -16,6 +16,17 @@ static const char *TAG = "factory";
 
 static const char *const ERASE_NS[] = {"net", "api", "appliance"};  // "prov" (QR-Code) bleibt
 
+// "tls" bleibt (Zertifikat der Box), aber die Umstellung auf „nur verschlüsselt“ wird zurückgenommen –
+// nach einem Reset muss auch eine ältere App per Port 80 neu koppeln können.
+static void clear_tls_only(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("tls", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_erase_key(h, "only");
+    nvs_commit(h);
+    nvs_close(h);
+}
+
 static void set_counter(uint8_t v)
 {
     nvs_handle_t h;
@@ -41,6 +52,7 @@ void factory_reset(void)
             nvs_close(h);
         }
     }
+    clear_tls_only();
     set_counter(0);
     esp_wifi_restore();  // gespeicherte WLAN-Zugangsdaten des Treibers löschen
     esp_restart();
@@ -105,6 +117,7 @@ void factory_check_power_cycles(void)
             nvs_commit(h);
             nvs_close(h);
         }
+        clear_tls_only();
         ESP_LOGW(TAG, "Werksreset ausgefuehrt");
         return;
     }
