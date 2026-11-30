@@ -8,6 +8,12 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 ## Unveröffentlicht
 
+### Behoben
+
+- Eine nicht lesbare SD-Karte fällt jetzt auf: Die Box meldet den Zustand der Karte (fehlt / nicht lesbar), statt
+  still auf den internen Speicher auszuweichen. Jeder Speicher hat eine Kennung, damit die App einen Kartentausch
+  erkennt.
+
 ### Sicherheit
 
 - **Verschlüsselte Verbindung zur App** (Port 8443): Jede Box hat ein eigenes Zertifikat, die App prüft genau
