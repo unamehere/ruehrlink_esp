@@ -59,7 +59,7 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
 
 | Methode | Pfad | Zweck |
 |---|---|---|
-| GET | `/api/v1/info` | Gerät: id, name, fw, api, Fähigkeiten, Maschine gekoppelt?, Speicher frei |
+| GET | `/api/v1/info` | Gerät: id, name, fw, api, Fähigkeiten, Maschine gekoppelt?, Speicher (`storage`: `backend`, `totalKB`, `freeKB`, ab 0.7 `lib` und `sd` = `ok`/`none`/`missing`/`unreadable`) |
 | GET | `/api/v1/state` | aktueller Maschinenstatus (wie WS `status`, geräteneutrale Feldnamen) |
 | POST | `/api/v1/machine/program` | Einzelwerte senden `{"temperature":°C,"time":s,"speed":n}` |
 | POST | `/api/v1/machine/stop` | Programm stoppen |
@@ -233,6 +233,11 @@ das gespeicherte Rezept trägt sie als eigenes `rev`.
   Ohne `since` (bzw. `0`) kommen alle Rezepte und keine Löschungen. Ungeordnet. Die Antwort wird gestreamt
   (`Transfer-Encoding: chunked`) und kann groß werden – die App liest sie ganz und merkt sich danach `rev`.
   Ist `rev` der Antwort **kleiner** als der Stand der App (andere Brücke, Speicher getauscht), holt die App alles neu (`since=0`).
+- Ab Firmware 0.7 enthält die Antwort `"lib":"<32 Hex-Zeichen>"` – die Kennung des Speichers (Datei `.bibliothek` auf
+  Karte bzw. internem Speicher). Ändert sie sich gegenüber dem Stand der App (Karte getauscht, herausgezogen, aus einer
+  anderen Box), holt die App **alles neu**, unabhängig von `rev`. Ist der neue Speicher leer, bietet die App an, ihre
+  bisherigen Rezepte zu übernehmen (`PUT` mit `If-Match: 0` = nur anlegen, gleiche IDs). Ohne `lib` (ältere
+  Firmware) gilt die Regel mit `rev`.
 - `GET /api/v1/recipes/{id}` – ein Rezept, Header `ETag: "<rev>"`. `404 {"error":"recipe"}` bzw. `{"error":"deleted"}`.
 - `PUT /api/v1/recipes/{id}` – Body = Rezept (JSON, **max. 16 KB**), Header `If-Match: <rev>`:
   `0` = neu (darf es noch nicht geben; ein gelöschtes Rezept zählt als nicht vorhanden),
