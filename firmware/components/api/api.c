@@ -1192,6 +1192,12 @@ static esp_err_t tls_start(void)
     return ESP_OK;
 }
 
+static void tls_start_task(void *arg)
+{
+    if (tls_start() != ESP_OK) ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar");
+    vTaskDelete(NULL);
+}
+
 esp_err_t api_start(void)
 {
     auth_init(on_pair_request);
@@ -1242,6 +1248,10 @@ esp_err_t api_start(void)
     esp_event_handler_register(SEQUENCER_EVENT, ESP_EVENT_ANY_ID, on_sequencer_event, NULL);
     ESP_LOGI(TAG, "App-API auf Port 80 bereit");
 
-    if (tls_start() != ESP_OK) ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar");
+    // Schlüssel erzeugen/Zertifikat signieren braucht mehr Stapel als der main-Task hat (4 KB → Stack
+    // protection fault). Eigener kurzer Task, der sich danach beendet; Port 80 läuft schon.
+    if (xTaskCreate(tls_start_task, "tls_init", 10240, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Verschluesselte App-API nicht verfuegbar (kein RAM fuer Start-Task)");
+    }
     return ESP_OK;
 }
