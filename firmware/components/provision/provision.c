@@ -266,6 +266,11 @@ static esp_err_t ep_token(uint32_t sid, const uint8_t *in, ssize_t inlen, uint8_
     esp_timer_start_once(s_stop_timer, AFTER_PAIR_US);
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "token", token);
+    // Über die verschlüsselte Bluetooth-Sitzung: die App kennt das Zertifikat der Box ab der ersten Verbindung.
+    if (api_tls_fingerprint()[0]) {
+        cJSON_AddNumberToObject(o, "tlsPort", api_tls_port());
+        cJSON_AddStringToObject(o, "tlsSha256", api_tls_fingerprint());
+    }
     return reply(o, out, outlen);
 }
 
