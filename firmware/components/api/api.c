@@ -416,6 +416,8 @@ static esp_err_t h_info(httpd_req_t *req)
     uint64_t total = 0, free_b = 0;
     cJSON *s = cJSON_AddObjectToObject(o, "storage");
     cJSON_AddStringToObject(s, "backend", storage_backend());
+    cJSON_AddStringToObject(s, "lib", storage_lib_id());   // wechselt mit der Karte (bf-002)
+    cJSON_AddStringToObject(s, "sd", storage_sd_state());  // ok | none | missing | unreadable
     if (storage_usage(&total, &free_b) == ESP_OK) {
         cJSON_AddNumberToObject(s, "totalKB", (double)(total / 1024));
         cJSON_AddNumberToObject(s, "freeKB", (double)(free_b / 1024));
@@ -762,7 +764,9 @@ static esp_err_t h_recipes(httpd_req_t *req)
     list_ctx_t c = {.req = req, .since = since, .first = true, .ok = true, .buf = malloc(STREAM_BLOCK)};
     if (!c.buf) return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "application/json");
-    int n = snprintf(c.buf, STREAM_BLOCK, "{\"rev\":%" PRIu32 ",\"changed\":[", recipes_rev());
+    // lib: Kennung des Speichers – wechselt sie, lädt die App alles neu (Karte getauscht, bf-002)
+    int n = snprintf(c.buf, STREAM_BLOCK, "{\"rev\":%" PRIu32 ",\"lib\":\"%s\",\"changed\":[", recipes_rev(),
+                     storage_lib_id());
     c.ok = httpd_resp_send_chunk(req, c.buf, n) == ESP_OK;
     if (c.ok) recipes_foreach(list_visit, &c);
     if (c.ok) c.ok = httpd_resp_send_chunk(req, "],\"deleted\":[", 13) == ESP_OK;

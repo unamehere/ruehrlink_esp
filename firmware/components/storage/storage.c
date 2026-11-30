@@ -12,7 +12,9 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_vfs_fat.h"
+#include "nvs.h"
 
 static const char *TAG = "storage";
 
@@ -31,6 +33,10 @@ static const char *TAG = "storage";
 #define IMPORT_DIR      "/.flash-import"    // auf der Karte: Kopie läuft (nach Abbruch verworfen)
 
 static const char *s_backend = "none";
+static const char *s_sd_state = "none";  // "ok" | "none" | "missing" | "unreadable" (bf-002)
+static char s_lib[33];                     // Kennung dieses Speichers (.bibliothek), 32 Hex-Zeichen
+
+#define LIB_FILE STORAGE_ROOT "/.bibliothek"
 
 #if CONFIG_RL_STORAGE_FLASH_FALLBACK
 #include "esp_partition.h"
@@ -107,6 +113,32 @@ static esp_err_t sd_mount(void)
 #endif
 
 const char *storage_backend(void) { return s_backend; }
+const char *storage_sd_state(void) { return s_sd_state; }
+const char *storage_lib_id(void) { return s_lib; }
+
+// Kennung des eingehängten Speichers lesen oder einmalig anlegen. Versteckt (".…"): copy_flash_to_sd kopiert sie
+// nicht mit – eine frisch befüllte Karte bekommt eine eigene Kennung, die App lädt dann neu (gewollt, bf-002).
+static void ensure_lib_id(void)
+{
+    s_lib[0] = '\0';
+    size_t n = 0;
+    char *old = storage_read(LIB_FILE, 64, &n);
+    if (old && n >= 32) {
+        bool hex = true;
+        for (int i = 0; i < 32; i++) hex = hex && ((old[i] >= '0' && old[i] <= '9') || (old[i] >= 'a' && old[i] <= 'f'));
+        if (hex) {
+            memcpy(s_lib, old, 32);
+            s_lib[32] = '\0';
+        }
+    }
+    free(old);
+    if (s_lib[0]) return;
+    uint8_t r[16];
+    esp_fill_random(r, sizeof(r));
+    for (int i = 0; i < 16; i++) snprintf(&s_lib[i * 2], 3, "%02x", r[i]);
+    if (storage_write(LIB_FILE, s_lib, 32) != ESP_OK) ESP_LOGE(TAG, "Speicherkennung nicht geschrieben");
+    else ESP_LOGI(TAG, "neue Speicherkennung %.8s...", s_lib);
+}
 
 // --- einmaliges Kopieren Flash → leere Karte ----------------------------------------------
 
@@ -241,12 +273,37 @@ out:
 }
 #endif
 
+// Merker „hier lief schon einmal eine Karte“ (NVS storage/sd_seen). Ohne Kartenerkennungs-Pin ist eine Karte,
+// die gar nicht antwortet, von „keine Karte“ nicht zu unterscheiden – so wird daraus wenigstens „fehlt“.
+static bool sd_seen(bool set)
+{
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open("storage", set ? NVS_READWRITE : NVS_READONLY, &h) != ESP_OK) return false;
+    if (set) {
+        nvs_get_u8(h, "sd_seen", &v);
+        if (!v) {
+            nvs_set_u8(h, "sd_seen", 1);
+            nvs_commit(h);
+        }
+        v = 1;
+    } else {
+        nvs_get_u8(h, "sd_seen", &v);
+    }
+    nvs_close(h);
+    return v == 1;
+}
+
 static esp_err_t backend_mount(void)
 {
     esp_err_t err = ESP_ERR_NOT_SUPPORTED;
 #if CONFIG_RL_STORAGE_USE_SD
     err = sd_mount();
+    // ESP_FAIL kommt erst nach erfolgreicher Karteninitialisierung (Dateisystem nicht einhängbar) – die Karte ist
+    // da, aber nicht lesbar. Andere Fehler (Timeout, keine Antwort): keine Karte bzw. sie fehlt.
+    s_sd_state = err == ESP_OK ? "ok" : err == ESP_FAIL ? "unreadable" : sd_seen(false) ? "missing" : "none";
     if (err == ESP_OK) {
+        sd_seen(true);
         s_backend = "sd";
 #if CONFIG_RL_STORAGE_FLASH_FALLBACK
         copy_flash_to_sd();
@@ -280,6 +337,7 @@ esp_err_t storage_init(void)
     ESP_LOGI(TAG, "%s unter %s: %llu kB frei von %llu kB", storage_backend(), STORAGE_ROOT,
              (unsigned long long)(free_b / 1024), (unsigned long long)(total / 1024));
     recover_tmp_files(STORAGE_ROOT);
+    ensure_lib_id();
     return ESP_OK;
 }
 

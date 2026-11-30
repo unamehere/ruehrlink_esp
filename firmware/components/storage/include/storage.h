@@ -20,6 +20,13 @@ esp_err_t storage_init(void);
 // Was gerade eingehängt ist: "sd", "flash" (Rückfall/Emulation) oder "none".
 const char *storage_backend(void);
 
+// Zustand der microSD beim Start: "ok", "none" (nie eine Karte), "missing" (beim letzten Mal lief eine, jetzt
+// antwortet keine) oder "unreadable" (Karte antwortet, Dateisystem nicht lesbar – die Box formatiert nicht selbst).
+const char *storage_sd_state(void);
+
+// Kennung des eingehängten Speichers (32 Hex-Zeichen, Datei .bibliothek). Wechselt mit der Karte; leer = keiner.
+const char *storage_lib_id(void);
+
 esp_err_t storage_usage(uint64_t *total_bytes, uint64_t *free_bytes);
 
 // Datei sicher ersetzen: erst nach <path>.tmp schreiben, dann über <path>.new umbenennen.
