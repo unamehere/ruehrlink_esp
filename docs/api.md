@@ -289,7 +289,7 @@ Brücke → App:
   `step` zählt ab 1 (`0` = kein Programm). `programId` ist `null` bei Inline-Programmen.
   `state`: `idle` · `waiting_start` (Knopf an der Maschine drücken) · `running` · `paused` · `done` · `aborted`.
   `reason`: `null` · `press_start` · `lid_open` · `bowl_missing` · `machine_paused` (am Gerät angehalten) ·
-  `disconnected` · `no_ack` (Maschine bestätigt nicht) · `user` (Abbruch per App) · `timeout` (30 min pausiert).
+  `disconnected` · `no_ack` (Maschine bestätigt nicht) · `user` (Abbruch per App) · `timeout` (30 min pausiert oder auf Start gewartet).
 - `weight`: `g` = netto nach Tara (rechnet die Brücke, alle Apps gleich), `gross` = Wert der Maschine. Nur solange die Waage läuft (`scale/watch` oder bis 120 s nach dem Hochklappen des Kopfs), max. 10 Nachrichten/s, mindestens 1/s. Die Brücke holt die Werte über eine eigene TLS-Verbindung vom Waage-Server der Maschine (`wss://<Maschine>:443/`).
 - `recipes` signalisiert, dass sich die Bibliothek geändert hat → App holt `GET /recipes?since=`.
 

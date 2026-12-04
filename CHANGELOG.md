@@ -26,6 +26,9 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   nach einem Absturz die Box versehentlich auf Werkseinstellungen zurücksetzen (Heim-WLAN, Kopplungen weg).
 - Nach dem Ausschalten der Maschine im Betrieb bleiben Updates und „Maschine neu koppeln“ nicht mehr als
   „beschäftigt“ blockiert.
+- Programme: Stopp-Befehle bei Abbruch oder Programmende werden wiederholt, falls die Maschine noch weiterläuft;
+  Ruheschritte laufen nach dem Öffnen und Schließen des Kopfs direkt weiter statt auf den Startknopf zu warten,
+  und das Warten auf den Startknopf endet nach 30 Minuten automatisch.
 
 ## 0.6.1 – 27.11.2026
 
