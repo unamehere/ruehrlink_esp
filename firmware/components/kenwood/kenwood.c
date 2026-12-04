@@ -107,9 +107,15 @@ static volatile bool s_onboarding;
 static void set_connected(bool on)
 {
     if (s_st.connected == on) return;
-    s_st.connected = on;
-    if (!on) s_ws_fd = -1;
-    else s_connect_count++;
+    if (!on) {
+        s_ws_fd = -1;
+        // Flüchtige Laufzeitfelder zurücksetzen, damit nach Ausschalten im Betrieb kein
+        // veraltetes active/running/heating hängen bleibt (FW-M1).
+        s_st = (appliance_status_t){ .lid_closed = true, .bowl_fitted = true };
+    } else {
+        s_st.connected = true;
+        s_connect_count++;
+    }
     ESP_LOGI(TAG, "%s", on ? "*** Maschine verbunden ***" : "Maschine getrennt");
     led_set_connected(on);
     appliance_set_status(&s_st);
@@ -451,9 +457,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
     int fd = httpd_req_to_sockfd(req);
     if (fd != s_ws_fd) {
         if (s_ws_fd >= 0) httpd_sess_trigger_close(s_server, s_ws_fd);
-        s_st.connected = false;  // damit set_connected() das Ereignis sicher auslöst
-        s_st.lid_closed = true;  // unbekannt bis zur nächsten Meldung (siehe s_st)
-        s_st.bowl_fitted = true;
+        s_st = (appliance_status_t){ .lid_closed = true, .bowl_fitted = true };  // sauberer Ausgangszustand (siehe s_st)
         s_pong_seen = false;
         s_ws_fd = fd;
         set_connected(true);

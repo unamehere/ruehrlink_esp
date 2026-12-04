@@ -657,7 +657,7 @@ static esp_err_t h_repair(httpd_req_t *req)
     if (!authorized(req)) return ESP_OK;
     appliance_status_t st;
     appliance_get_status(&st);
-    if (sequencer_active() || st.active) return send_error(req, "409 Conflict", "busy");
+    if (sequencer_active() || (st.connected && st.active)) return send_error(req, "409 Conflict", "busy");
     esp_err_t err = appliance_forget();
     if (err == ESP_ERR_INVALID_STATE) return send_error(req, "409 Conflict", "busy");
     if (err == ESP_ERR_NOT_SUPPORTED) return send_error(req, "501 Not Implemented", "not_supported");
@@ -980,7 +980,7 @@ static esp_err_t h_ota(httpd_req_t *req)
     }
     appliance_status_t st;
     appliance_get_status(&st);
-    if (sequencer_active() || st.active) return send_error(req, "409 Conflict", "busy");
+    if (sequencer_active() || (st.connected && st.active)) return send_error(req, "409 Conflict", "busy");
 
     esp_err_t err = update_begin(req->content_len);
     if (err == ESP_ERR_INVALID_SIZE) return send_error(req, "413 Payload Too Large", "size");
