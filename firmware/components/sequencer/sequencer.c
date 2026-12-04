@@ -348,8 +348,9 @@ static void begin_step(int idx, int64_t now)
 
 static void finish(int64_t now)
 {
-    // Timer-Schritte (z. B. Heizen) und noch laufende Nicht-Timer-Schritte (z. B. overdue) am Ende stoppen
-    if (is_timer_step(&s_job.steps[s_idx]) || started(&s_st)) request_stop(now);
+    // Timer-Schritte (z. B. Heizen) und noch laufende Nicht-Timer-Schritte (z. B. overdue) am Ende stoppen.
+    // Warmhalten (F4) startet die KCL95 nach einem Heizprogramm selbst – das beendet der Nutzer in der App.
+    if (is_timer_step(&s_job.steps[s_idx]) || (started(&s_st) && !s_st.keep_warm)) request_stop(now);
     set_state(SEQUENCER_DONE, SEQUENCER_REASON_NONE, now, "letzter Schritt abgelaufen");
 }
 
