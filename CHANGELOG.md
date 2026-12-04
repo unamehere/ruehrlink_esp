@@ -14,6 +14,7 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   dieses. Zugangsschlüssel und Befehle gehen nicht mehr im Klartext durchs WLAN.
 - Sobald sich eine App 0.7 verschlüsselt angemeldet hat, beantwortet die Box unverschlüsselt nur noch die
   Versionsabfrage – ältere Apps zeigen dann „App aktualisieren“. Gekoppelte Handys müssen nicht neu koppeln.
+- Die Maschinen-Schnittstelle (Port 443) ist nur noch im Maschinen-WLAN erreichbar, nicht mehr aus dem Heim-WLAN.
 
 ### Geändert
 

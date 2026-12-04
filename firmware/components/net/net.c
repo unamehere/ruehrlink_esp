@@ -14,6 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "mdns.h"
 #include "nvs.h"
 
@@ -476,3 +477,21 @@ esp_err_t net_start(void)
 const char *net_device_id(void) { return s_id; }
 const char *net_ap_ssid(void) { return s_ap_ssid; }
 const char *net_ap_password(void) { return s_ap_pass; }
+
+bool net_sock_is_ap(int sockfd)
+{
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (getsockname(sockfd, (struct sockaddr *)&local, &len) != 0) return false;
+    uint32_t ap = ipaddr_addr(NET_AP_IP);
+    if (local.ss_family == AF_INET) return ((struct sockaddr_in *)&local)->sin_addr.s_addr == ap;
+#if CONFIG_LWIP_IPV6
+    // httpd lauscht mit IPv6 auf beiden Protokollen: IPv4 kommt dann als ::ffff:a.b.c.d
+    if (local.ss_family == AF_INET6) {
+        const uint8_t *b = ((struct sockaddr_in6 *)&local)->sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        return memcmp(b, mapped, sizeof(mapped)) == 0 && memcmp(b + 12, &ap, 4) == 0;
+    }
+#endif
+    return false;
+}

@@ -23,8 +23,6 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "lwip/inet.h"
-#include "lwip/sockets.h"
 #include "nvs.h"
 
 #include "appliance.h"
@@ -126,14 +124,11 @@ static void tls_only_set(void)
     ESP_LOGW(TAG, "Erste Anmeldung ueber TLS - Port 80 beantwortet ab jetzt nur noch /info");
 }
 
-// Port 80 nach der Umstellung: alles außer /info abweisen (App ≥ 0.7 spricht nur noch TLS).
-static bool local_is_ap(int sockfd);
-
 // Maschinen-WLAN: auf Port 80 schließt on_open die Verbindung. Auf 8443 ruft esp_https_server open_fn erst nach
 // dem Handshake und ignoriert den Rückgabewert – deshalb hier zusätzlich je Anfrage prüfen.
 static bool from_machine_ap(httpd_req_t *req)
 {
-    if (!local_is_ap(httpd_req_to_sockfd(req))) return false;
+    if (!net_sock_is_ap(httpd_req_to_sockfd(req))) return false;
     httpd_sess_trigger_close(req->handle, httpd_req_to_sockfd(req));
     send_error(req, "403 Forbidden", "network");
     return true;
@@ -351,7 +346,7 @@ static void on_sequencer_event(void *arg, esp_event_base_t base, int32_t id, voi
 // Token als ?token=… schon beim Handshake prüfen
 static esp_err_t ws_pre_handshake(httpd_req_t *req)
 {
-    if (local_is_ap(httpd_req_to_sockfd(req))) return ESP_FAIL;
+    if (net_sock_is_ap(httpd_req_to_sockfd(req))) return ESP_FAIL;
     if (s_tls_only && !is_tls(req)) {
         httpd_resp_set_status(req, "403 Forbidden");
         httpd_resp_sendstr(req, "tls");
@@ -1231,27 +1226,9 @@ void api_issue_token(char *out, size_t len) { auth_new_token(out, len); }
 
 // Die App-API gibt es nur im Heim-WLAN. Verbindungen über das WLAN der Maschine (AP, NET_AP_IP)
 // werden gleich beim Öffnen geschlossen – dort hat nur die Maschine etwas zu suchen (EN 18031 GEC).
-static bool local_is_ap(int sockfd)
-{
-    struct sockaddr_storage local;
-    socklen_t len = sizeof(local);
-    if (getsockname(sockfd, (struct sockaddr *)&local, &len) != 0) return false;
-    uint32_t ap = ipaddr_addr(NET_AP_IP);
-    if (local.ss_family == AF_INET) return ((struct sockaddr_in *)&local)->sin_addr.s_addr == ap;
-#if CONFIG_LWIP_IPV6
-    // httpd lauscht mit IPv6 auf beiden Protokollen: IPv4 kommt dann als ::ffff:a.b.c.d
-    if (local.ss_family == AF_INET6) {
-        const uint8_t *b = ((struct sockaddr_in6 *)&local)->sin6_addr.s6_addr;
-        static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-        return memcmp(b, mapped, sizeof(mapped)) == 0 && memcmp(b + 12, &ap, 4) == 0;
-    }
-#endif
-    return false;
-}
-
 static esp_err_t on_open(httpd_handle_t hd, int sockfd)
 {
-    if (local_is_ap(sockfd)) {
+    if (net_sock_is_ap(sockfd)) {
         ESP_LOGW(TAG, "Verbindung ueber das Maschinen-WLAN abgelehnt");
         if (hd == s_tls_server) httpd_sess_trigger_close(hd, sockfd);  // Rückgabewert zählt dort nicht
         return ESP_FAIL;
