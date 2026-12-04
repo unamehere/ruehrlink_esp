@@ -29,6 +29,8 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 - Programme: Stopp-Befehle bei Abbruch oder Programmende werden wiederholt, falls die Maschine noch weiterläuft;
   Ruheschritte laufen nach dem Öffnen und Schließen des Kopfs direkt weiter statt auf den Startknopf zu warten,
   und das Warten auf den Startknopf endet nach 30 Minuten automatisch.
+- Waage: Gleichzeitiges Neukoppeln der Maschine während einer laufenden Waagen-Verbindung ist jetzt sauber
+  abgesichert (kein Speicherfehler mehr, laufende Waagen-Sitzung wird beendet).
 
 ## 0.6.1 – 27.11.2026
 

@@ -543,6 +543,8 @@ static esp_err_t fallback_handler(httpd_req_t *req)
 
 static esp_err_t start(void)
 {
+    kenwood_scale_init();
+
     httpd_ssl_config_t cfg = HTTPD_SSL_CONFIG_DEFAULT();
     cfg.servercert = cert_start;
     cfg.servercert_len = cert_end - cert_start;

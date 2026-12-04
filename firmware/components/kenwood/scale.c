@@ -23,6 +23,7 @@
 #include "esp_timer.h"
 #include "esp_tls.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
@@ -46,17 +47,42 @@ extern const uint8_t setup_cert_start[] asm("_binary_setup_server_pem_start");
 extern const uint8_t setup_cert_end[] asm("_binary_setup_server_pem_end");
 
 static volatile uint32_t s_host;
-static volatile int64_t s_until_us;
-static bool s_running;  // Task läuft (geschützt durch s_mux)
+static int64_t s_until_us;  // geschützt durch s_mux
+static bool s_running;      // Task läuft (geschützt durch s_mux)
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static bool needed(void) { return esp_timer_get_time() < s_until_us; }
+// Schützt s_pin, s_pin_len, s_pin_loaded sowie s_session / s_session_drop (FW-S2).
+static StaticSemaphore_t s_lock_buf;
+static SemaphoreHandle_t s_lock;
+
+void kenwood_scale_init(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
+}
+
+static bool needed_locked(void) { return esp_timer_get_time() < s_until_us; }
+
+static bool needed(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    bool n = needed_locked();
+    portEXIT_CRITICAL(&s_mux);
+    return n;
+}
 
 // Der TLS-Handshake ist an der Maschine langsam (sie rechnet selbst). Gemessen 15.11.: mit allen
 // Kurven ~4,6–5,2 s (die Maschine wählt eine größere), nur P-256 ~2,4–2,7 s; X25519 lehnt sie ab.
 // Sitzungs-Wiederaufnahme beherrscht sie (Stand fw dieser KCL95) nicht – bleibt drin, schadet nicht.
 #ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
-static esp_tls_client_session_t *s_session;
+static esp_tls_client_session_t *s_session;  // Freigabe ausschließlich im Waagen-Task, Zugriff unter s_lock
+static bool s_session_drop;                  // von kenwood_scale_forget() gesetzt, vom Waagen-Task ausgewertet
+
+static void drop_session_locked(void)
+{
+    esp_tls_free_client_session(s_session);
+    s_session = NULL;
+    s_session_drop = false;
+}
 #endif
 static bool s_cert_checked;
 static bool s_p256_failed;  // P-256 einmal abgelehnt → ab dann die Standardliste
@@ -71,7 +97,7 @@ static uint8_t *s_pin;
 static size_t s_pin_len;
 static bool s_pin_loaded;
 
-static void load_pin(void)
+static void load_pin_locked(void)
 {
     if (s_pin_loaded) return;
     s_pin_loaded = true;
@@ -88,11 +114,12 @@ static void load_pin(void)
     nvs_close(h);
 }
 
-static void store_pin(const uint8_t *der, size_t len)
+static void store_pin_locked(const uint8_t *der, size_t len)
 {
     uint8_t *copy = malloc(len);
     if (!copy) return;
     memcpy(copy, der, len);
+    free(s_pin);
     s_pin = copy;
     s_pin_len = len;
     nvs_handle_t h;
@@ -111,8 +138,12 @@ static int verify_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flag
         *flags = 0;
         return 0;
     }
-    if (!s_pin) {
-        store_pin(crt->raw.p, crt->raw.len);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!needed()) {
+        // Lease wurde während des Handshakes beendet (z. B. kenwood_scale_forget) → kein neues Pinning
+        *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    } else if (!s_pin) {
+        store_pin_locked(crt->raw.p, crt->raw.len);
         *flags = 0;
     } else if (crt->raw.len == s_pin_len && memcmp(crt->raw.p, s_pin, s_pin_len) == 0) {
         *flags = 0;
@@ -120,6 +151,7 @@ static int verify_cb(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flag
         ESP_LOGE(TAG, "fremdes Zertifikat – Waage nicht verbunden");
         *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
     }
+    xSemaphoreGive(s_lock);
     return 0;
 }
 
@@ -131,7 +163,9 @@ static esp_err_t tls_attach(void *conf)
     if (mbedtls_x509_crt_parse(&s_chain, setup_cert_start, setup_cert_end - setup_cert_start) != 0) {
         return ESP_FAIL;
     }
-    load_pin();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    load_pin_locked();
+    xSemaphoreGive(s_lock);
     mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(conf, &s_chain, NULL);
     mbedtls_ssl_conf_verify(conf, verify_cb, NULL);
@@ -141,16 +175,25 @@ static esp_err_t tls_attach(void *conf)
 
 void kenwood_scale_forget(void)
 {
+    portENTER_CRITICAL(&s_mux);
+    s_until_us = 0;  // laufende Sitzung beenden
+    portEXIT_CRITICAL(&s_mux);
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     free(s_pin);
     s_pin = NULL;
     s_pin_len = 0;
     s_pin_loaded = true;
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+    s_session_drop = true;  // Ticket wird vom Waagen-Task verworfen
+#endif
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, NVS_KEY);
         nvs_commit(h);
         nvs_close(h);
     }
+    xSemaphoreGive(s_lock);
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +300,10 @@ static void session(uint32_t ip)
         .timeout_ms = 5000,
     };
 #ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_session_drop) drop_session_locked();
     cfg.client_session = s_session;
+    xSemaphoreGive(s_lock);
 #endif
     esp_tls_t *tls = esp_tls_init();
     if (!tls) return;
@@ -272,18 +318,27 @@ static void session(uint32_t ip)
         }
         esp_tls_conn_destroy(tls);
 #ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
-        esp_tls_free_client_session(s_session);  // evtl. abgelaufen – nächster Versuch voll
-        s_session = NULL;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        drop_session_locked();  // evtl. abgelaufen oder verworfen – nächster Versuch voll
+        xSemaphoreGive(s_lock);
 #endif
         return;
     }
     int64_t t_tls = esp_timer_get_time();
 #ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
-    if (s_cert_checked) {  // neue Sitzung: für das nächste Mal merken
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_session_drop) {
+        drop_session_locked();  // während des Handshakes vergessen → Ticket nicht übernehmen
+    } else if (s_cert_checked) {  // neue Sitzung: für das nächste Mal merken
         esp_tls_free_client_session(s_session);
         s_session = esp_tls_get_client_session(tls);
     }
+    xSemaphoreGive(s_lock);
 #endif
+    if (!needed()) {
+        esp_tls_conn_destroy(tls);
+        return;
+    }
     int fd = -1;
     if (esp_tls_get_conn_sockfd(tls, &fd) == ESP_OK && fd >= 0) {
         struct timeval tv = {.tv_sec = RCV_TIMEOUT_S};
@@ -374,11 +429,16 @@ static void scale_task(void *arg)
             continue;
         }
         portENTER_CRITICAL(&s_mux);
-        bool still = needed();
+        bool still = needed_locked();
         if (!still) s_running = false;
         portEXIT_CRITICAL(&s_mux);
         if (!still) break;
     }
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_session_drop) drop_session_locked();
+    xSemaphoreGive(s_lock);
+#endif
     appliance_scale_stopped();
     ESP_LOGI(TAG, "aus");
     vTaskDelete(NULL);
