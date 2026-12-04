@@ -1022,10 +1022,16 @@ static esp_err_t h_reset(httpd_req_t *req)
         wipe = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(b, "wipe"));
         cJSON_Delete(b);
     }
+    appliance_status_t st;
+    appliance_get_status(&st);
+    if (sequencer_active() || (st.connected && st.active)) return send_error(req, "409 Conflict", "busy");
     ESP_LOGW(TAG, "Werksreset aus der App%s", wipe ? " - alles loeschen" : "");
+    if (wipe) {
+        if (factory_wipe_later(500) != ESP_OK) return send_error(req, "503 Service Unavailable", "memory");
+    } else {
+        factory_reset_later(500);
+    }
     tls_reset(wipe);
-    if (wipe) factory_wipe_later(500);
-    else factory_reset_later(500);
     return send_json(req, "202 Accepted", cJSON_CreateObject());
 }
 

@@ -31,6 +31,8 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   und das Warten auf den Startknopf endet nach 30 Minuten automatisch.
 - Waage: Gleichzeitiges Neukoppeln der Maschine während einer laufenden Waagen-Verbindung ist jetzt sauber
   abgesichert (kein Speicherfehler mehr, laufende Waagen-Sitzung wird beendet).
+- Werksreset über die App wird abgelehnt, solange ein Programm oder die Maschine läuft; beim „Alles löschen“
+  meldet die Box bei Speichermangel jetzt einen Fehler statt still ohne Löschen der Nutzerdaten zurückzusetzen.
 
 ## 0.6.1 – 27.11.2026
 

@@ -155,6 +155,8 @@ zum Chip passen, sonst lehnt die Box sie gleich zu Beginn des Uploads ab.
   Weitergabe/Verkauf. Ohne `wipe` wie bisher: Antwort `202`, nach 0,5 s Werksreset und Neustart. Gelöscht: Heim-WLAN, alle
   App-Tokens, Passwort des Maschinen-WLANs (Maschine muss neu gekoppelt werden). Bleibt: Einrichtungs-Code
   (QR auf dem Etikett) und Rezepte. Ohne App: Netzteil 5× kurz hintereinander aus/ein (< 10 s an).
+  Fehler: `409 {"error":"busy"}` solange ein Programm läuft oder die Maschine arbeitet; `503 {"error":"memory"}`
+  wenn bei `wipe: true` der Lösch-Task nicht gestartet werden kann (kein stiller Rückfall auf Reset ohne Löschen).
 
 - `POST /api/v1/time` – Body `{"epoch": 1794500000, "tz": "Europe/Berlin"}` (Unix-Sekunden, IANA-Zone).
   Antwort `204`. Die App schickt das bei jedem Verbinden.
