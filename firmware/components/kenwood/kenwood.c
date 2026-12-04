@@ -300,13 +300,16 @@ static esp_err_t https_setup(const char *path, esp_http_client_method_t method, 
         .crt_bundle_attach = pin_attach,  // nur das hinterlegte Zertifikat der Maschine
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) return ESP_ERR_NO_MEM;
     if (body) {
         esp_http_client_set_header(c, "Content-Type", "application/json");
         esp_http_client_set_post_field(c, body, strlen(body));
     }
     esp_err_t err = esp_http_client_perform(c);
-    ESP_LOGI(TAG, "Kopplung %s: %s, HTTP %d", path, esp_err_to_name(err), esp_http_client_get_status_code(c));
+    int status = esp_http_client_get_status_code(c);
+    ESP_LOGI(TAG, "Kopplung %s: %s, HTTP %d", path, esp_err_to_name(err), status);
     esp_http_client_cleanup(c);
+    if (err == ESP_OK && (status < 200 || status >= 300)) err = ESP_FAIL;
     return err;
 }
 

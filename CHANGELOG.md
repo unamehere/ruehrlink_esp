@@ -33,6 +33,8 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   abgesichert (kein Speicherfehler mehr, laufende Waagen-Sitzung wird beendet).
 - Werksreset über die App wird abgelehnt, solange ein Programm oder die Maschine läuft; beim „Alles löschen“
   meldet die Box bei Speichermangel jetzt einen Fehler statt still ohne Löschen der Nutzerdaten zurückzusetzen.
+- Maschinen-Kopplung erkennt Fehlerantworten der Maschine (HTTP-Status außerhalb 2xx) sofort als fehlgeschlagen,
+  statt 3 Minuten auf eine Verbindung zu warten.
 
 ## 0.6.1 – 27.11.2026
 
