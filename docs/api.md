@@ -65,7 +65,7 @@ Max. 8 gekoppelte Apps; die älteste fällt heraus.
 | POST | `/api/v1/machine/stop` | Programm stoppen |
 | POST | `/api/v1/scale/watch` | Waage liefern lassen `{"seconds":30}` (max. 300); App erneuert alle ~10 s, solange sie sie zeigt. 409 `not_connected`, 501 `no_scale` |
 | POST | `/api/v1/scale/tare` | aktuelles Gewicht als Null → `{"g":0,"tare":g}`; 409 `no_weight` ohne Messwert |
-| POST | `/api/v1/sequence/start` | Programm starten `{"programId":"…"}` oder inline `{"name":"…","steps":[…]}` |
+| POST | `/api/v1/sequence/start` | Programm starten `{"programId":"…"}` oder inline `{"name":"…","steps":[…]}` (optional `"bowlCheck":false`) |
 | POST | `/api/v1/sequence/abort` | laufendes Programm abbrechen (stoppt auch die Maschine) |
 | GET | `/api/v1/sequence` | Zustand des Programms (wie WS `seq`), z. B. nach dem Wiederverbinden der App |
 | GET | `/api/v1/recipes?since=<rev>` | Änderungen seit Revision: `{"rev":n,"changed":[…],"deleted":[ids]}` |
@@ -138,6 +138,7 @@ zum Chip passen, sonst lehnt die Box sie gleich zu Beginn des Uploads ab.
 | `scale` | 0.3 | `POST /scale/watch`, WS `weight` |
 | `scale.tare` | 0.3 | `POST /scale/tare` |
 | `sequence` | 0.3 | `/sequence/start`, `/sequence/abort`, `GET /sequence`, WS `seq` |
+| `sequence.bowl_check` | 0.7 | `POST /sequence/start` mit `{"bowlCheck":false}` – Schritte ohne Hitze ohne Schüssel-Erkennung |
 | `programs` | 0.3 | `GET /programs` |
 | `recipes` | 0.3 | `/recipes`, WS `recipes` |
 | `media` | 0.3 | `/media` |
@@ -195,6 +196,11 @@ zum Chip passen, sonst lehnt die Box sie gleich zu Beginn des Uploads ab.
   Ruheschritte (`speed: 0, temperature: 0`) laufen nur in der Brücke ohne Befehl an die Maschine (Kopf/Schüssel
   dürfen dabei geöffnet werden); für den nächsten Maschinenschritt danach meldet die Brücke wieder
   `waiting_start`/`press_start`.
+  Optionales Feld `"bowlCheck": false` (Standard `true`, Fähigkeit `sequence.bowl_check`, für Nachbau-Schüsseln
+  ohne Erkennung): Bei Schritten ohne Hitze (`temperature: 0`) zählt nur der geschlossene Kopf (`lidClosed`), eine
+  fehlende Schüssel pausiert nicht und blockiert den Start nicht. Bei Schritten mit Hitze (`temperature > 0`) gilt
+  weiter die Schüssel-Erkennung (`not_ready` beim Start bzw. Pause `bowl_missing`, da Induktion die Metallschüssel
+  braucht).
   Fehler: `400 {"error":"empty|too_many|range|hot_speed|total_time|first_step","step":<index ab 0>}`,
   `404 {"error":"program"}`, `409 {"error":"not_connected|busy|not_ready"}` (`not_ready` = Schüssel fehlt
   oder Kopf offen).
