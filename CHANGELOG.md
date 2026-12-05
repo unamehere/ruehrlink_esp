@@ -37,6 +37,8 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   statt 3 Minuten auf eine Verbindung zu warten.
 - Ruheschritte in Programmen (z. B. Teigruhe) laufen nur noch in der Box, ohne einen nicht startbaren Timer an die
   Maschine zu senden; Kopf und Schüssel dürfen währenddessen geöffnet werden (F44).
+- Heizschritte mit Rühren werden während längerer Aufheizphasen nicht mehr vorzeitig beendet, solange die Maschine
+  ihren Timer bis zur Zieltemperatur anhält (F43).
 
 ## 0.6.1 – 27.11.2026
 
