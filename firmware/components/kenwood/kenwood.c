@@ -107,18 +107,51 @@ static volatile bool s_onboarding;
 static void set_connected(bool on)
 {
     if (s_st.connected == on) return;
-    s_st.connected = on;
-    if (!on) s_ws_fd = -1;
-    else s_connect_count++;
+    if (!on) {
+        s_ws_fd = -1;
+        // Flüchtige Laufzeitfelder zurücksetzen, damit nach Ausschalten im Betrieb kein
+        // veraltetes active/running/heating hängen bleibt (FW-M1).
+        s_st = (appliance_status_t){ .lid_closed = true, .bowl_fitted = true };
+    } else {
+        s_st.connected = true;
+        s_connect_count++;
+    }
     ESP_LOGI(TAG, "%s", on ? "*** Maschine verbunden ***" : "Maschine getrennt");
     led_set_connected(on);
     appliance_set_status(&s_st);
+}
+
+static esp_err_t on_session_open(httpd_handle_t hd, int fd)
+{
+    if (!net_sock_is_ap(fd)) {
+        ESP_LOGW(TAG, "Verbindung ausserhalb des Maschinen-WLANs abgelehnt");
+        httpd_sess_trigger_close(hd, fd);  // esp_https_server ignoriert den Rückgabewert
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 static void on_session_close(httpd_handle_t hd, int fd)
 {
     if (fd == s_ws_fd) set_connected(false);
     close(fd);
+}
+
+// Der Maschinen-Server (Port 443) darf nur im Maschinen-WLAN (NET_AP_IP) antworten.
+// esp_https_server ignoriert den Rückgabewert von open_fn; daher am Anfang jedes Handlers
+// zusätzlich prüfen und fremde Verbindungen schließen (FW-S1).
+static bool require_ap(httpd_req_t *req)
+{
+    int fd = httpd_req_to_sockfd(req);
+    if (net_sock_is_ap(fd)) return true;
+    ESP_LOGW(TAG, "Anfrage ausserhalb des Maschinen-WLANs abgelehnt");
+    httpd_sess_trigger_close(req->handle, fd);
+    return false;
+}
+
+static esp_err_t ws_pre_handshake(httpd_req_t *req)
+{
+    return require_ap(req) ? ESP_OK : ESP_FAIL;
 }
 
 // ---------------------------------------------------------------------------
@@ -267,13 +300,16 @@ static esp_err_t https_setup(const char *path, esp_http_client_method_t method, 
         .crt_bundle_attach = pin_attach,  // nur das hinterlegte Zertifikat der Maschine
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) return ESP_ERR_NO_MEM;
     if (body) {
         esp_http_client_set_header(c, "Content-Type", "application/json");
         esp_http_client_set_post_field(c, body, strlen(body));
     }
     esp_err_t err = esp_http_client_perform(c);
-    ESP_LOGI(TAG, "Kopplung %s: %s, HTTP %d", path, esp_err_to_name(err), esp_http_client_get_status_code(c));
+    int status = esp_http_client_get_status_code(c);
+    ESP_LOGI(TAG, "Kopplung %s: %s, HTTP %d", path, esp_err_to_name(err), status);
     esp_http_client_cleanup(c);
+    if (err == ESP_OK && (status < 200 || status >= 300)) err = ESP_FAIL;
     return err;
 }
 
@@ -418,14 +454,13 @@ static void handle_message(char *raw)
 
 static esp_err_t ws_handler(httpd_req_t *req)
 {
+    if (!require_ap(req)) return ESP_FAIL;
     // ESP-IDF 6 ruft den Handler beim Handshake nicht auf. Die Maschine schickt direkt nach
     // dem Verbinden ihren Status – der erste Frame einer neuen Verbindung übernimmt sie.
     int fd = httpd_req_to_sockfd(req);
     if (fd != s_ws_fd) {
         if (s_ws_fd >= 0) httpd_sess_trigger_close(s_server, s_ws_fd);
-        s_st.connected = false;  // damit set_connected() das Ereignis sicher auslöst
-        s_st.lid_closed = true;  // unbekannt bis zur nächsten Meldung (siehe s_st)
-        s_st.bowl_fitted = true;
+        s_st = (appliance_status_t){ .lid_closed = true, .bowl_fitted = true };  // sauberer Ausgangszustand (siehe s_st)
         s_pong_seen = false;
         s_ws_fd = fd;
         set_connected(true);
@@ -489,6 +524,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
 // Boot-Abfragen der Maschine. Firmware-Updates werden immer abgelehnt (Produkt bleibt kompatibel).
 static esp_err_t devices_handler(httpd_req_t *req)
 {
+    if (!require_ap(req)) return ESP_FAIL;
     ESP_LOGI(TAG, "GET %.100s", req->uri);
     httpd_resp_set_type(req, "application/json");
     if (strncmp(req->uri, "/devices/hello", 14) == 0) {
@@ -500,6 +536,7 @@ static esp_err_t devices_handler(httpd_req_t *req)
 
 static esp_err_t fallback_handler(httpd_req_t *req)
 {
+    if (!require_ap(req)) return ESP_FAIL;
     ESP_LOGW(TAG, "unbekannte Anfrage: %.100s", req->uri);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"action\":\"none\"}");
@@ -509,6 +546,8 @@ static esp_err_t fallback_handler(httpd_req_t *req)
 
 static esp_err_t start(void)
 {
+    kenwood_scale_init();
+
     httpd_ssl_config_t cfg = HTTPD_SSL_CONFIG_DEFAULT();
     cfg.servercert = cert_start;
     cfg.servercert_len = cert_end - cert_start;
@@ -517,6 +556,7 @@ static esp_err_t start(void)
     cfg.httpd.max_open_sockets = 3;
     cfg.httpd.lru_purge_enable = true;
     cfg.httpd.uri_match_fn = httpd_uri_match_wildcard;
+    cfg.httpd.open_fn = on_session_open;
     cfg.httpd.close_fn = on_session_close;
     cfg.httpd.ctrl_port = 32770;  // App-API nutzt den Standard
 
@@ -528,7 +568,7 @@ static esp_err_t start(void)
     const httpd_uri_t uris[] = {
         {.uri = "/devices/*", .method = HTTP_GET, .handler = devices_handler},
         {.uri = "/ws/*", .method = HTTP_GET, .handler = ws_handler, .is_websocket = true,
-         .handle_ws_control_frames = true},
+         .handle_ws_control_frames = true, .ws_pre_handshake_cb = ws_pre_handshake},
         {.uri = "/*", .method = HTTP_GET, .handler = fallback_handler},
         {.uri = "/*", .method = HTTP_POST, .handler = fallback_handler},
     };

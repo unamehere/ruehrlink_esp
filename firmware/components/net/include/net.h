@@ -56,3 +56,6 @@ void net_ap_renew_password(void);
 
 // Heim-WLAN und mDNS-Eintrag ergänzen, sobald bekannt (z. B. Firmware-Version).
 void net_mdns_set_txt(const char *key, const char *value);
+
+// Prüft, ob die lokale Adresse eines Sockets im Maschinen-WLAN (NET_AP_IP) liegt.
+bool net_sock_is_ap(int sockfd);

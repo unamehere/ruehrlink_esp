@@ -80,9 +80,13 @@ static void wipe_task(void *arg)
     factory_reset();
 }
 
-void factory_wipe_later(int ms)
+esp_err_t factory_wipe_later(int ms)
 {
-    if (xTaskCreate(wipe_task, "wipe", 6144, (void *)(intptr_t)ms, 5, NULL) != pdPASS) factory_reset_later(ms);
+    if (xTaskCreate(wipe_task, "wipe", 6144, (void *)(intptr_t)ms, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "kein RAM fuer Loesch-Task");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
 void factory_check_power_cycles(void)

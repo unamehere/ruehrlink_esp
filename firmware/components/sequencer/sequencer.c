@@ -23,8 +23,12 @@ ESP_EVENT_DEFINE_BASE(SEQUENCER_EVENT);
 #define MAX_RETRIES      2
 #define RETRY_US         (1000 * 1000LL)           // Abstand zwischen Wiederholungen
 #define RAMP_US          (800 * 1000LL)
-#define PAUSE_MAX_US     (30LL * 60 * 1000000)
-#define FALLBACK_US      (10 * 1000000LL)           // falls die Restzeit der Maschine nicht kommt
+#define PAUSE_MAX_US      (30LL * 60 * 1000000)
+#define WAIT_START_MAX_US (30LL * 60 * 1000000)     // ohne Start am Gerät nicht dauerhaft warten
+#define STOP_MAX_RETRIES  3                         // Stopp bei Fehler / laufender Maschine begrenzt wiederholen
+#define STOP_ERR_US       (1000 * 1000LL)           // nach Sendefehler/Ablehnung bald erneut versuchen
+#define STOP_WAIT_US      (3 * 1000000LL)           // time=1 s braucht ~1–2 s, bis die Maschine steht
+#define FALLBACK_US       (10 * 1000000LL)          // falls die Restzeit der Maschine nicht kommt
 #define MAX_PLAN         16                         // Rampe + Zielwert
 // 60-°C-Logik (B1): Ab hot_temp drosselt die KCL95 die Stufe selbst, wird der Inhalt wieder kühler, geht sie
 // aber nicht von selbst hoch (Anleitung Z. 3839–3843). Die Brücke sendet die gewünschte Stufe dann neu.
@@ -63,9 +67,11 @@ static int s_plan_n, s_plan_pos, s_retries;
 static bool s_await_ack, s_need_start, s_seen_counting;
 static bool s_hot_limited;          // Stufe des laufenden Schritts ist wegen heißem Inhalt gedrosselt (B1)
 static bool s_pub_retry;            // letzter Stand ging nicht raus (Ereignisschleife voll)
+static bool s_stop_pending, s_stop_sent_ok;  // offener Stopp nach Abbruch/Ende, bis die Maschine steht
+static int s_stop_retries;
 static uint32_t s_dropped;          // verworfene Meldungen (Warteschlange voll), fürs Protokoll
 static int64_t s_ack_deadline, s_next_send_at, s_step_started, s_elapsed_us, s_last_tick, s_paused_since,
-    s_last_pub;
+    s_waiting_since, s_stop_next_at, s_last_pub;
 static sequencer_state_t s_state = SEQUENCER_IDLE;
 static sequencer_reason_t s_reason = SEQUENCER_REASON_NONE;
 
@@ -111,6 +117,7 @@ static bool too_fast_when_hot(const appliance_caps_t *c, uint8_t v)
 }
 
 static bool is_timer_step(const sequencer_step_t *s) { return s->speed == 0; }
+static bool is_rest_step(const sequencer_step_t *s) { return s->speed == 0 && s->temperature == 0; }
 
 // Läuft das Programm der Maschine? machineActive zählt – motorOn wechselt bei Rührintervallen (F11).
 static bool started(const appliance_status_t *st) { return st->active || st->running || st->heating; }
@@ -161,6 +168,9 @@ static void set_state(sequencer_state_t st, sequencer_reason_t r, int64_t now, c
         s_step_started = now;
         s_seen_counting = false;
     }
+    if (st == SEQUENCER_WAITING_START && (s_state != SEQUENCER_WAITING_START || r != s_reason)) {
+        s_waiting_since = now;
+    }
     s_state = st;
     s_reason = r;
     publish(now);
@@ -175,10 +185,66 @@ static void clear_plan(void)
     s_await_ack = false;
 }
 
+static void send_stop(int64_t now)
+{
+    if (!s_st.connected) {
+        s_stop_pending = false;
+        return;
+    }
+    esp_err_t err = appliance_stop();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Stopp senden fehlgeschlagen: %s", esp_err_to_name(err));
+        s_stop_sent_ok = false;
+        s_stop_pending = true;
+        s_stop_next_at = now + STOP_ERR_US;
+        return;
+    }
+    s_stop_sent_ok = true;
+    s_stop_pending = started(&s_st);
+    s_stop_next_at = now + STOP_WAIT_US;
+}
+
+static void request_stop(int64_t now)
+{
+    s_stop_retries = 0;
+    send_stop(now);
+}
+
+static void check_pending_stop(int64_t now)
+{
+    if (!s_stop_pending) return;
+    if (uxQueueMessagesWaiting(s_queue) == 0) {
+        appliance_status_t cur;
+        appliance_get_status(&cur);
+        s_st = cur;
+    }
+    if (!s_st.connected) {
+        ESP_LOGW(TAG, "Stopp-Pruefung beendet: Maschine getrennt");
+        s_stop_pending = false;
+        return;
+    }
+    if (s_stop_sent_ok && !started(&s_st)) {
+        s_stop_pending = false;
+        return;
+    }
+    if (now < s_stop_next_at) return;
+    if (s_stop_retries < STOP_MAX_RETRIES) {
+        s_stop_retries++;
+        ESP_LOGW(TAG, "Stopp wiederholen (%d/%d, aktiv %d, Motor %d, heizt %d)", s_stop_retries, STOP_MAX_RETRIES,
+                 s_st.active, s_st.running, s_st.heating);
+        send_stop(now);
+    } else {
+        ESP_LOGE(TAG, "Maschine nach %d Stopp-Wiederholungen noch aktiv (aktiv %d, Motor %d, heizt %d)",
+                 STOP_MAX_RETRIES, s_st.active, s_st.running, s_st.heating);
+        s_stop_pending = false;
+    }
+}
+
 static void abort_seq(sequencer_reason_t r, int64_t now)
 {
     clear_plan();
-    if (r != SEQUENCER_REASON_DISCONNECTED) appliance_stop();
+    if (r != SEQUENCER_REASON_DISCONNECTED) request_stop(now);
+    else s_stop_pending = false;
     set_state(SEQUENCER_ABORTED, r, now, "Abbruch");
 }
 
@@ -234,7 +300,14 @@ static void step_sent(int64_t now)
 
 static void on_ack(bool ok, int64_t now)
 {
-    if (!s_await_ack) return;  // z. B. Bestätigung des Stopps
+    if (!s_await_ack) {
+        if (s_stop_pending && !ok) {
+            ESP_LOGW(TAG, "Stopp nicht bestaetigt – erneuter Versuch");
+            s_stop_sent_ok = false;
+            if (s_stop_next_at > now + STOP_ERR_US) s_stop_next_at = now + STOP_ERR_US;
+        }
+        return;
+    }
     s_await_ack = false;
     if (!ok) {
         if (s_retries < MAX_RETRIES) {
@@ -275,7 +348,9 @@ static void begin_step(int idx, int64_t now)
 
 static void finish(int64_t now)
 {
-    if (is_timer_step(&s_job.steps[s_idx])) appliance_stop();  // Heizen am Ende abschalten
+    // Timer-Schritte (z. B. Heizen) und noch laufende Nicht-Timer-Schritte (z. B. overdue) am Ende stoppen.
+    // Warmhalten (F4) startet die KCL95 nach einem Heizprogramm selbst – das beendet der Nutzer in der App.
+    if (is_timer_step(&s_job.steps[s_idx]) || (started(&s_st) && !s_st.keep_warm)) request_stop(now);
     set_state(SEQUENCER_DONE, SEQUENCER_REASON_NONE, now, "letzter Schritt abgelaufen");
 }
 
@@ -296,6 +371,7 @@ static void pause_seq(sequencer_reason_t r, int64_t now)
 // Zustand lehnt sie neue Werte ab (gemessen 13.11., F12). Also nichts senden – nur auf den Knopfdruck warten.
 // Läuft sie in derselben Meldung schon wieder (Knopf sofort gedrückt), gleich weiter – sonst bliebe der Ablauf bei
 // „Knopf drücken“ stehen (F26).
+// Ausnahme Ruheschritt (speed == 0 && temperature == 0): an der Maschine läuft nichts zum Starten – direkt weiter.
 static void resume_after_safety(int64_t now)
 {
     if (s_need_start) {
@@ -303,8 +379,13 @@ static void resume_after_safety(int64_t now)
         ESP_LOGW(TAG, "Schritt %d war beim Oeffnen noch nicht bestaetigt", s_idx + 1);
         s_need_start = false;
     }
-    if (started(&s_st)) set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "Kopf/Schuessel wieder ok, laeuft schon");
-    else set_state(SEQUENCER_WAITING_START, SEQUENCER_REASON_PRESS_START, now, "Kopf/Schuessel wieder ok");
+    if (s_idx < s_job.n && is_rest_step(&s_job.steps[s_idx])) {
+        set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "Kopf/Schuessel wieder ok, Ruheschritt laeuft weiter");
+    } else if (started(&s_st)) {
+        set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "Kopf/Schuessel wieder ok, laeuft schon");
+    } else {
+        set_state(SEQUENCER_WAITING_START, SEQUENCER_REASON_PRESS_START, now, "Kopf/Schuessel wieder ok");
+    }
 }
 
 static void start_job(job_t *job, int64_t now)
@@ -312,6 +393,9 @@ static void start_job(job_t *job, int64_t now)
     s_job = *job;
     free(job);
     clear_plan();
+    s_stop_pending = false;
+    s_stop_retries = 0;
+    s_waiting_since = now;
     appliance_get_status(&s_st);  // frischer Stand, falls im Leerlauf Meldungen verloren gingen (F26)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     memset(&s_info, 0, sizeof(s_info));
@@ -330,6 +414,9 @@ static void on_status(const appliance_status_t *st, int64_t now)
 {
     appliance_status_t prev = s_st;
     s_st = *st;
+    if (s_stop_pending && (!st->connected || (s_stop_sent_ok && !started(st)))) {
+        s_stop_pending = false;
+    }
     if (!is_active(s_state)) return;
 
     if (!st->connected) {
@@ -380,7 +467,10 @@ static void tick(int64_t now)
 {
     int64_t dt = s_last_tick ? now - s_last_tick : 0;
     s_last_tick = now;
-    if (!is_active(s_state)) return;
+    if (!is_active(s_state)) {
+        check_pending_stop(now);
+        return;
+    }
 
     // Rückfall: eine verworfene Statusmeldung (Warteschlange voll) nachholen. Nur bei leerer Warteschlange,
     // sonst käme danach noch eine ältere Meldung und der Stand spränge zurück.
@@ -407,6 +497,7 @@ static void tick(int64_t now)
     if (s_state == SEQUENCER_WAITING_START) {
         // Absicherung: läuft die Maschine schon, ohne dass on_status() es gesehen hat (F26) → weiter
         if (started(&s_st)) set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "Maschine laeuft (Takt)");
+        else if (now - s_waiting_since > WAIT_START_MAX_US) abort_seq(SEQUENCER_REASON_TIMEOUT, now);
         return;
     }
     if (s_state != SEQUENCER_RUNNING) return;

@@ -25,6 +25,7 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   dieses. Zugangsschlüssel und Befehle gehen nicht mehr im Klartext durchs WLAN.
 - Sobald sich eine App 0.7 verschlüsselt angemeldet hat, beantwortet die Box unverschlüsselt nur noch die
   Versionsabfrage – ältere Apps zeigen dann „App aktualisieren“. Gekoppelte Handys müssen nicht neu koppeln.
+- Die Maschinen-Schnittstelle (Port 443) ist nur noch im Maschinen-WLAN erreichbar, nicht mehr aus dem Heim-WLAN.
 
 ### Geändert
 
@@ -34,6 +35,17 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 - Werksreset durch „5-mal kurz einstecken“ zählt nur noch echtes Einstecken. Bisher konnte eine Neustart-Schleife
   nach einem Absturz die Box versehentlich auf Werkseinstellungen zurücksetzen (Heim-WLAN, Kopplungen weg).
+- Nach dem Ausschalten der Maschine im Betrieb bleiben Updates und „Maschine neu koppeln“ nicht mehr als
+  „beschäftigt“ blockiert.
+- Programme: Stopp-Befehle bei Abbruch oder Programmende werden wiederholt, falls die Maschine noch weiterläuft;
+  Ruheschritte laufen nach dem Öffnen und Schließen des Kopfs direkt weiter statt auf den Startknopf zu warten,
+  und das Warten auf den Startknopf endet nach 30 Minuten automatisch.
+- Waage: Gleichzeitiges Neukoppeln der Maschine während einer laufenden Waagen-Verbindung ist jetzt sauber
+  abgesichert (kein Speicherfehler mehr, laufende Waagen-Sitzung wird beendet).
+- Werksreset über die App wird abgelehnt, solange ein Programm oder die Maschine läuft; beim „Alles löschen“
+  meldet die Box bei Speichermangel jetzt einen Fehler statt still ohne Löschen der Nutzerdaten zurückzusetzen.
+- Maschinen-Kopplung erkennt Fehlerantworten der Maschine (HTTP-Status außerhalb 2xx) sofort als fehlgeschlagen,
+  statt 3 Minuten auf eine Verbindung zu warten.
 
 ## 0.6.1 – 27.11.2026
 

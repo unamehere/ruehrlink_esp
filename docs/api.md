@@ -155,6 +155,8 @@ zum Chip passen, sonst lehnt die Box sie gleich zu Beginn des Uploads ab.
   Weitergabe/Verkauf. Ohne `wipe` wie bisher: Antwort `202`, nach 0,5 s Werksreset und Neustart. Gelöscht: Heim-WLAN, alle
   App-Tokens, Passwort des Maschinen-WLANs (Maschine muss neu gekoppelt werden). Bleibt: Einrichtungs-Code
   (QR auf dem Etikett) und Rezepte. Ohne App: Netzteil 5× kurz hintereinander aus/ein (< 10 s an).
+  Fehler: `409 {"error":"busy"}` solange ein Programm läuft oder die Maschine arbeitet; `503 {"error":"memory"}`
+  wenn bei `wipe: true` der Lösch-Task nicht gestartet werden kann (kein stiller Rückfall auf Reset ohne Löschen).
 
 - `POST /api/v1/time` – Body `{"epoch": 1794500000, "tz": "Europe/Berlin"}` (Unix-Sekunden, IANA-Zone).
   Antwort `204`. Die App schickt das bei jedem Verbinden.
@@ -294,7 +296,7 @@ Brücke → App:
   `step` zählt ab 1 (`0` = kein Programm). `programId` ist `null` bei Inline-Programmen.
   `state`: `idle` · `waiting_start` (Knopf an der Maschine drücken) · `running` · `paused` · `done` · `aborted`.
   `reason`: `null` · `press_start` · `lid_open` · `bowl_missing` · `machine_paused` (am Gerät angehalten) ·
-  `disconnected` · `no_ack` (Maschine bestätigt nicht) · `user` (Abbruch per App) · `timeout` (30 min pausiert).
+  `disconnected` · `no_ack` (Maschine bestätigt nicht) · `user` (Abbruch per App) · `timeout` (30 min pausiert oder auf Start gewartet).
 - `weight`: `g` = netto nach Tara (rechnet die Brücke, alle Apps gleich), `gross` = Wert der Maschine. Nur solange die Waage läuft (`scale/watch` oder bis 120 s nach dem Hochklappen des Kopfs), max. 10 Nachrichten/s, mindestens 1/s. Die Brücke holt die Werte über eine eigene TLS-Verbindung vom Waage-Server der Maschine (`wss://<Maschine>:443/`).
 - `recipes` signalisiert, dass sich die Bibliothek geändert hat → App holt `GET /recipes?since=`.
 
