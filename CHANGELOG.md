@@ -16,6 +16,12 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   Versionsabfrage – ältere Apps zeigen dann „App aktualisieren“. Gekoppelte Handys müssen nicht neu koppeln.
 - Die Maschinen-Schnittstelle (Port 443) ist nur noch im Maschinen-WLAN erreichbar, nicht mehr aus dem Heim-WLAN.
 
+### Neu
+
+- Programme können mit `"bowlCheck": false` (Fähigkeit `sequence.bowl_check`) für Schüsseln ohne Erkennung
+  (z. B. Kunststoff-Nachbauten) gestartet werden: Bei Schritten ohne Hitze zählt nur der geschlossene Kopf,
+  bei Heizschritten bleibt die Schüssel-Erkennung aktiv (F49).
+
 ### Geändert
 
 - App-API Version 2 (= API 1 über TLS), Fähigkeit `tls`, mDNS-Feld `tls=8443`.

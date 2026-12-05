@@ -58,6 +58,7 @@ static const char *const FEATURES[] = {
     "scale",            // POST /scale/watch, WS weight
     "scale.tare",       // POST /scale/tare
     "sequence",         // /sequence/start|abort, GET /sequence, WS seq
+    "sequence.bowl_check", // POST /sequence/start {"bowlCheck":false}: Schritte ohne Hitze ohne Schüssel-Erkennung
     "programs",         // GET /programs
     "recipes",          // /recipes, WS recipes
     "media",            // /media
@@ -575,6 +576,8 @@ static esp_err_t h_seq_start(httpd_req_t *req)
     int n = steps ? parse_steps(cJSON_GetObjectItemCaseSensitive(src, "steps"), steps) : -1;
     char name[40];
     strlcpy(name, json_str(src, "name"), sizeof(name));
+    const cJSON *bc = cJSON_GetObjectItemCaseSensitive(b, "bowlCheck");
+    bool bowl_check = !cJSON_IsBool(bc) || cJSON_IsTrue(bc);
     cJSON_Delete(prog);
     cJSON_Delete(b);
     if (!steps) return httpd_resp_send_500(req);
@@ -583,7 +586,8 @@ static esp_err_t h_seq_start(httpd_req_t *req)
         return send_error(req, "400 Bad Request", "range");
     }
     sequencer_error_t e = {.code = "too_many", .step = -1};
-    esp_err_t err = n > SEQUENCER_MAX_STEPS ? ESP_ERR_INVALID_ARG : sequencer_start(pid, name, steps, n, &e);
+    esp_err_t err =
+        n > SEQUENCER_MAX_STEPS ? ESP_ERR_INVALID_ARG : sequencer_start(pid, name, steps, n, bowl_check, &e);
     free(steps);
     if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_STATE) {
         cJSON *o = cJSON_CreateObject();

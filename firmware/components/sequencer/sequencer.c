@@ -42,6 +42,7 @@ typedef struct {
     char name[40];
     sequencer_step_t steps[SEQUENCER_MAX_STEPS];
     int n;
+    bool bowl_check;
 } job_t;
 
 typedef enum { MSG_START, MSG_ABORT, MSG_STATUS, MSG_ACK } msg_type_t;
@@ -120,6 +121,19 @@ static bool too_fast_when_hot(const appliance_caps_t *c, uint8_t v)
 
 static bool is_timer_step(const sequencer_step_t *s) { return s->speed == 0; }
 static bool is_rest_step(const sequencer_step_t *s) { return s->speed == 0 && s->temperature == 0; }
+
+// Schüssel-Erkennung nötig? Mit bowl_check == false nur bei Heizschritten (Induktion braucht die Metallschüssel, F49).
+static bool needs_bowl(const sequencer_step_t *s, bool bowl_check) { return bowl_check || s->temperature > 0; }
+
+static bool step_safe(const appliance_status_t *st, const sequencer_step_t *s, bool bowl_check)
+{
+    return st->lid_closed && (!needs_bowl(s, bowl_check) || st->bowl_fitted);
+}
+
+static sequencer_reason_t safety_reason(const appliance_status_t *st, const sequencer_step_t *s, bool bowl_check)
+{
+    return (needs_bowl(s, bowl_check) && !st->bowl_fitted) ? SEQUENCER_REASON_BOWL_MISSING : SEQUENCER_REASON_LID_OPEN;
+}
 
 // Läuft das Programm der Maschine? machineActive zählt – motorOn wechselt bei Rührintervallen (F11).
 static bool started(const appliance_status_t *st) { return st->active || st->running || st->heating; }
@@ -384,11 +398,12 @@ static void begin_step(int idx, int64_t now)
     if (prev && ((is_rest_step(prev) && !is_rest_step(step)) || (is_timer_step(prev) && !is_timer_step(step)))) {
         s_need_start = true;
     }
-    // War Kopf/Schüssel während des vorigen Ruheschritts noch offen, erst nach dem Schließen senden.
-    if (!s_st.bowl_fitted || !s_st.lid_closed) {
+    // War Kopf/Schüssel während des vorigen Ruheschritts noch offen (oder fehlt bei einem Heizschritt die
+    // erkannte Schüssel trotz bowlCheck == false), erst senden, wenn alles bereit ist.
+    if (!step_safe(&s_st, step, s_job.bowl_check)) {
         s_defer_send = true;
         s_need_start = true;
-        pause_seq(s_st.bowl_fitted ? SEQUENCER_REASON_LID_OPEN : SEQUENCER_REASON_BOWL_MISSING, now);
+        pause_seq(safety_reason(&s_st, step, s_job.bowl_check), now);
         return;
     }
     plan_step(step, step->time_s, true, now);
@@ -461,8 +476,8 @@ static void start_job(job_t *job, int64_t now)
     strlcpy(s_info.program_id, s_job.program_id, sizeof(s_info.program_id));
     strlcpy(s_info.name, s_job.name, sizeof(s_info.name));
     xSemaphoreGive(s_lock);
-    ESP_LOGI(TAG, "Programm \"%s\" (%s) mit %d Schritten", s_job.name, s_job.program_id[0] ? s_job.program_id : "inline",
-             s_job.n);
+    ESP_LOGI(TAG, "Programm \"%s\" (%s) mit %d Schritten%s", s_job.name, s_job.program_id[0] ? s_job.program_id : "inline",
+             s_job.n, s_job.bowl_check ? "" : " (ohne Schuessel-Pruefung bei 0 C)");
     s_need_start = true;
     s_state = SEQUENCER_WAITING_START;
     s_reason = SEQUENCER_REASON_NONE;
@@ -485,10 +500,10 @@ static void on_status(const appliance_status_t *st, int64_t now)
     const sequencer_step_t *step = s_idx < s_job.n ? &s_job.steps[s_idx] : NULL;
     if (!step) return;
     bool rest = is_rest_step(step);
-    bool safe = st->bowl_fitted && st->lid_closed;
+    bool safe = step_safe(st, step, s_job.bowl_check);
     // Ruheschritt (F44): an der Maschine läuft nichts – Kopf/Schüssel öffnen pausiert nicht.
     if (!rest && !safe && s_state != SEQUENCER_PAUSED) {
-        pause_seq(st->bowl_fitted ? SEQUENCER_REASON_LID_OPEN : SEQUENCER_REASON_BOWL_MISSING, now);
+        pause_seq(safety_reason(st, step, s_job.bowl_check), now);
         return;
     }
     if (s_state == SEQUENCER_PAUSED) {
@@ -498,7 +513,7 @@ static void on_status(const appliance_status_t *st, int64_t now)
             set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "am Geraet fortgesetzt");
         } else if (!rest && !safe && s_reason != SEQUENCER_REASON_LID_OPEN &&
                    s_reason != SEQUENCER_REASON_BOWL_MISSING) {
-            pause_seq(st->bowl_fitted ? SEQUENCER_REASON_LID_OPEN : SEQUENCER_REASON_BOWL_MISSING, now);
+            pause_seq(safety_reason(st, step, s_job.bowl_check), now);
         }
         return;
     }
@@ -687,14 +702,14 @@ static esp_err_t validate(const sequencer_step_t *steps, int n, sequencer_error_
 }
 
 esp_err_t sequencer_start(const char *program_id, const char *name, const sequencer_step_t *steps, int n,
-                          sequencer_error_t *err)
+                          bool bowl_check, sequencer_error_t *err)
 {
     esp_err_t e = validate(steps, n, err);
     if (e != ESP_OK) return e;
     appliance_status_t st;
     appliance_get_status(&st);
     if (!st.connected) return (err->code = "not_connected"), ESP_ERR_INVALID_STATE;
-    if (!st.bowl_fitted || !st.lid_closed) return (err->code = "not_ready"), ESP_ERR_INVALID_STATE;
+    if (!step_safe(&st, &steps[0], bowl_check)) return (err->code = "not_ready"), ESP_ERR_INVALID_STATE;
 
     job_t *job = calloc(1, sizeof(job_t));
     if (!job) return ESP_ERR_NO_MEM;
@@ -702,6 +717,7 @@ esp_err_t sequencer_start(const char *program_id, const char *name, const sequen
     strlcpy(job->name, name ? name : "", sizeof(job->name));
     memcpy(job->steps, steps, n * sizeof(sequencer_step_t));
     job->n = n;
+    job->bowl_check = bowl_check;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool busy = is_active(s_info.state);

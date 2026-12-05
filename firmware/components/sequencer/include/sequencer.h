@@ -65,10 +65,12 @@ typedef struct {
 
 esp_err_t sequencer_init(void);
 
-// Prüft alle Schritte gegen die Grenzwerte und startet. ESP_ERR_INVALID_ARG bei ungültigen
-// Schritten, ESP_ERR_INVALID_STATE wenn das Gerät nicht bereit ist oder schon etwas läuft.
+// Prüft alle Schritte gegen die Grenzwerte und startet. Mit bowl_check == false zählt bei Schritten ohne
+// Hitze (temperature == 0) nur der geschlossene Kopf; bei Heizschritten gilt weiter die Schüssel-Erkennung.
+// ESP_ERR_INVALID_ARG bei ungültigen Schritten, ESP_ERR_INVALID_STATE wenn das Gerät nicht bereit ist oder
+// schon etwas läuft.
 esp_err_t sequencer_start(const char *program_id, const char *name, const sequencer_step_t *steps, int n,
-                          sequencer_error_t *err);
+                          bool bowl_check, sequencer_error_t *err);
 
 // Bricht ab und stoppt die Maschine. ESP_ERR_INVALID_STATE, wenn nichts läuft.
 esp_err_t sequencer_abort(void);
