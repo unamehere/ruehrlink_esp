@@ -64,7 +64,7 @@ static int s_idx;
 static appliance_status_t s_st;
 static appliance_program_t s_plan[MAX_PLAN];
 static int s_plan_n, s_plan_pos, s_retries;
-static bool s_await_ack, s_need_start, s_seen_counting;
+static bool s_await_ack, s_need_start, s_seen_counting, s_defer_send;
 static bool s_hot_limited;          // Stufe des laufenden Schritts ist wegen heißem Inhalt gedrosselt (B1)
 static bool s_pub_retry;            // letzter Stand ging nicht raus (Ereignisschleife voll)
 static bool s_stop_pending, s_stop_sent_ok;  // offener Stopp nach Abbruch/Ende, bis die Maschine steht
@@ -121,6 +121,12 @@ static bool is_rest_step(const sequencer_step_t *s) { return s->speed == 0 && s-
 
 // Läuft das Programm der Maschine? machineActive zählt – motorOn wechselt bei Rührintervallen (F11).
 static bool started(const appliance_status_t *st) { return st->active || st->running || st->heating; }
+
+// Läuft an der Maschine noch etwas oder steht vom vorigen Schritt noch eine Anzeige?
+static bool machine_busy_or_shown(const appliance_status_t *st)
+{
+    return started(st) || st->keep_warm || st->remaining_s > 0 || st->speed_set > 0 || st->temp_set > 0;
+}
 
 static void publish(int64_t now)
 {
@@ -243,7 +249,10 @@ static void check_pending_stop(int64_t now)
 static void abort_seq(sequencer_reason_t r, int64_t now)
 {
     clear_plan();
-    if (r != SEQUENCER_REASON_DISCONNECTED) request_stop(now);
+    bool unsent = s_defer_send;
+    s_defer_send = false;
+    bool rest = s_job.n > 0 && s_idx < s_job.n && is_rest_step(&s_job.steps[s_idx]);
+    if (r != SEQUENCER_REASON_DISCONNECTED && ((!rest && !unsent) || machine_busy_or_shown(&s_st))) request_stop(now);
     else s_stop_pending = false;
     set_state(SEQUENCER_ABORTED, r, now, "Abbruch");
 }
@@ -271,6 +280,7 @@ static void plan_step(const sequencer_step_t *step, uint32_t time_s, bool ramp, 
 
 static void send_planned(int64_t now)
 {
+    s_defer_send = false;
     const appliance_program_t *p = &s_plan[s_plan_pos];
     esp_err_t err = appliance_send(p);
     if (err != ESP_OK) {
@@ -332,25 +342,59 @@ static void on_ack(bool ok, int64_t now)
 // ---------------------------------------------------------------------------
 // Ablauf
 
+static void pause_seq(sequencer_reason_t r, int64_t now)
+{
+    clear_plan();
+    s_paused_since = now;
+    set_state(SEQUENCER_PAUSED, r, now, "Status");
+}
+
 static void begin_step(int idx, int64_t now)
 {
     const sequencer_step_t *prev = idx > 0 ? &s_job.steps[idx - 1] : NULL;
     s_idx = idx;
     s_elapsed_us = 0;
     s_hot_limited = false;
+    s_defer_send = false;
     const sequencer_step_t *step = &s_job.steps[idx];
-    // Nach einer Ruhephase (Motor aus) startet die KCL95 nicht von selbst – gemessen 13.11. (F10):
+    if (is_rest_step(step)) {
+        // Ruheschritte laufen nur in der Box (F44): kein setProgramme, sofort aktiv, kein Warten auf ACK/Knopf.
+        clear_plan();
+        s_need_start = false;
+        s_step_started = now;
+        s_seen_counting = false;
+        // Noch an der KCL95 prüfen: leert appliance_stop() (time=1 s) eine laufende/stehende Anzeige sauber,
+        // ohne einen nicht startbaren 1-s-Timer stehen zu lassen?
+        if (s_st.connected && machine_busy_or_shown(&s_st)) request_stop(now);
+        ESP_LOGI(TAG, "Schritt %d/%d: Ruheschritt (%lu s, nur in der Box)", idx + 1, s_job.n,
+                 (unsigned long)step->time_s);
+        set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "Ruheschritt (nur in der Box)");
+        return;
+    }
+    // Nach einem Ruheschritt oder Schritt ohne Motor startet die KCL95 nicht von selbst (F10, F44):
     // gleich nach dem Senden „Knopf drücken“ melden statt abzuwarten.
-    if (prev && is_timer_step(prev) && !is_timer_step(step)) s_need_start = true;
+    if (prev && ((is_rest_step(prev) && !is_rest_step(step)) || (is_timer_step(prev) && !is_timer_step(step)))) {
+        s_need_start = true;
+    }
+    // War Kopf/Schüssel während des vorigen Ruheschritts noch offen, erst nach dem Schließen senden.
+    if (!s_st.bowl_fitted || !s_st.lid_closed) {
+        s_defer_send = true;
+        s_need_start = true;
+        pause_seq(s_st.bowl_fitted ? SEQUENCER_REASON_LID_OPEN : SEQUENCER_REASON_BOWL_MISSING, now);
+        return;
+    }
     plan_step(step, step->time_s, true, now);
-    publish(now);
+    if (s_need_start) set_state(SEQUENCER_WAITING_START, SEQUENCER_REASON_NONE, now, "Schritt senden");
+    else publish(now);
 }
 
 static void finish(int64_t now)
 {
-    // Timer-Schritte (z. B. Heizen) und noch laufende Nicht-Timer-Schritte (z. B. overdue) am Ende stoppen.
-    // Warmhalten (F4) startet die KCL95 nach einem Heizprogramm selbst – das beendet der Nutzer in der App.
-    if (is_timer_step(&s_job.steps[s_idx]) || (started(&s_st) && !s_st.keep_warm)) request_stop(now);
+    const sequencer_step_t *step = &s_job.steps[s_idx];
+    s_defer_send = false;
+    // Heizen ohne Motor und noch laufende Motor-Schritte (z. B. overdue) am Ende stoppen; bei Ruheschritten läuft
+    // an der Maschine nichts (F44). Warmhalten (F4) startet die KCL95 selbst – das beendet der Nutzer in der App.
+    if ((is_timer_step(step) && !is_rest_step(step)) || (started(&s_st) && !s_st.keep_warm)) request_stop(now);
     set_state(SEQUENCER_DONE, SEQUENCER_REASON_NONE, now, "letzter Schritt abgelaufen");
 }
 
@@ -360,13 +404,6 @@ static void step_end(int64_t now)
     else finish(now);
 }
 
-static void pause_seq(sequencer_reason_t r, int64_t now)
-{
-    clear_plan();
-    s_paused_since = now;
-    set_state(SEQUENCER_PAUSED, r, now, "Status");
-}
-
 // Nach Schüssel/Kopf: Die KCL95 hat ihr Programm selbst angehalten und behält Restzeit und Stufe; in diesem
 // Zustand lehnt sie neue Werte ab (gemessen 13.11., F12). Also nichts senden – nur auf den Knopfdruck warten.
 // Läuft sie in derselben Meldung schon wieder (Knopf sofort gedrückt), gleich weiter – sonst bliebe der Ablauf bei
@@ -374,6 +411,19 @@ static void pause_seq(sequencer_reason_t r, int64_t now)
 // Ausnahme Ruheschritt (speed == 0 && temperature == 0): an der Maschine läuft nichts zum Starten – direkt weiter.
 static void resume_after_safety(int64_t now)
 {
+    if (s_idx < s_job.n && is_rest_step(&s_job.steps[s_idx])) {
+        s_defer_send = false;
+        s_need_start = false;
+        set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "Kopf/Schuessel wieder ok, Ruheschritt laeuft weiter");
+        return;
+    }
+    if (s_defer_send && s_idx < s_job.n) {
+        const sequencer_step_t *step = &s_job.steps[s_idx];
+        s_need_start = true;
+        plan_step(step, step->time_s, true, now);
+        set_state(SEQUENCER_WAITING_START, SEQUENCER_REASON_NONE, now, "Kopf/Schuessel wieder ok, Schritt senden");
+        return;
+    }
     if (s_need_start) {
         // Schritt war beim Öffnen noch nicht bestätigt: der Plan ist verworfen, step_sent() kommt nicht mehr
         ESP_LOGW(TAG, "Schritt %d war beim Oeffnen noch nicht bestaetigt", s_idx + 1);
@@ -396,6 +446,7 @@ static void start_job(job_t *job, int64_t now)
     s_stop_pending = false;
     s_stop_retries = 0;
     s_waiting_since = now;
+    s_defer_send = false;
     appliance_get_status(&s_st);  // frischer Stand, falls im Leerlauf Meldungen verloren gingen (F26)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     memset(&s_info, 0, sizeof(s_info));
@@ -423,8 +474,12 @@ static void on_status(const appliance_status_t *st, int64_t now)
         abort_seq(SEQUENCER_REASON_DISCONNECTED, now);
         return;
     }
+    const sequencer_step_t *step = s_idx < s_job.n ? &s_job.steps[s_idx] : NULL;
+    if (!step) return;
+    bool rest = is_rest_step(step);
     bool safe = st->bowl_fitted && st->lid_closed;
-    if (!safe && s_state != SEQUENCER_PAUSED) {
+    // Ruheschritt (F44): an der Maschine läuft nichts – Kopf/Schüssel öffnen pausiert nicht.
+    if (!rest && !safe && s_state != SEQUENCER_PAUSED) {
         pause_seq(st->bowl_fitted ? SEQUENCER_REASON_LID_OPEN : SEQUENCER_REASON_BOWL_MISSING, now);
         return;
     }
@@ -433,7 +488,8 @@ static void on_status(const appliance_status_t *st, int64_t now)
             resume_after_safety(now);
         } else if (s_reason == SEQUENCER_REASON_MACHINE_PAUSED && started(st)) {
             set_state(SEQUENCER_RUNNING, SEQUENCER_REASON_NONE, now, "am Geraet fortgesetzt");
-        } else if (!safe && s_reason != SEQUENCER_REASON_LID_OPEN && s_reason != SEQUENCER_REASON_BOWL_MISSING) {
+        } else if (!rest && !safe && s_reason != SEQUENCER_REASON_LID_OPEN &&
+                   s_reason != SEQUENCER_REASON_BOWL_MISSING) {
             pause_seq(st->bowl_fitted ? SEQUENCER_REASON_LID_OPEN : SEQUENCER_REASON_BOWL_MISSING, now);
         }
         return;
@@ -448,7 +504,6 @@ static void on_status(const appliance_status_t *st, int64_t now)
         return;
     }
     // RUNNING: am Gerät angehalten? (nicht kurz vor Schrittende und nicht nach einer Ruhephase)
-    const sequencer_step_t *step = &s_job.steps[s_idx];
     if (!is_timer_step(step) && s_plan_n == 0 && started(&prev) && !started(st) && st->remaining_s > LEAD_S) {
         pause_seq(SEQUENCER_REASON_MACHINE_PAUSED, now);
         return;

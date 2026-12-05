@@ -35,6 +35,8 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
   meldet die Box bei Speichermangel jetzt einen Fehler statt still ohne Löschen der Nutzerdaten zurückzusetzen.
 - Maschinen-Kopplung erkennt Fehlerantworten der Maschine (HTTP-Status außerhalb 2xx) sofort als fehlgeschlagen,
   statt 3 Minuten auf eine Verbindung zu warten.
+- Ruheschritte in Programmen (z. B. Teigruhe) laufen nur noch in der Box, ohne einen nicht startbaren Timer an die
+  Maschine zu senden; Kopf und Schüssel dürfen währenddessen geöffnet werden (F44).
 
 ## 0.6.1 – 27.11.2026
 

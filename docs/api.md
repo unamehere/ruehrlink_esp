@@ -191,7 +191,10 @@ zum Chip passen, sonst lehnt die Box sie gleich zu Beginn des Uploads ab.
   oder inline `{"name":"Pizzateig","steps":[{"speed":7,"time":60,"temperature":0,"label":"Unterrühren"}, …]}`
   (max. 20 Schritte, Summe ≤ `timeMaxS`). Antwort `202` mit dem Zustand (wie `GET /sequence`).
   Die Brücke sendet Schritt 1; **gestartet wird am Gerät** (Knopf drücken, Zustand `waiting_start`), danach
-  laufen alle Schritte ohne weiteren Knopfdruck (Werte werden live nachgeschoben).
+  laufen aufeinanderfolgende Maschinenschritte ohne weiteren Knopfdruck (Werte werden live nachgeschoben).
+  Ruheschritte (`speed: 0, temperature: 0`) laufen nur in der Brücke ohne Befehl an die Maschine (Kopf/Schüssel
+  dürfen dabei geöffnet werden); für den nächsten Maschinenschritt danach meldet die Brücke wieder
+  `waiting_start`/`press_start`.
   Fehler: `400 {"error":"empty|too_many|range|hot_speed|total_time|first_step","step":<index ab 0>}`,
   `404 {"error":"program"}`, `409 {"error":"not_connected|busy|not_ready"}` (`not_ready` = Schüssel fehlt
   oder Kopf offen).
@@ -362,7 +365,9 @@ Bearbeiten im neuen Format. Die Brücke nimmt beide Formate an.
 ```
 
 Die Werte im Beispiel sind Platzhalter – echte Werte werden an der Maschine ermittelt.
-Ob eine Ruhephase per `speed: 0` im laufenden Programm funktioniert, ist **noch zu testen**.
+Ruheschritte (`speed: 0, temperature: 0`) zählt die Brücke allein, ohne einen Befehl an die Maschine zu senden;
+Kopf und Schüssel dürfen dabei geöffnet werden. Für den nächsten Maschinenschritt danach ist an der Maschine
+erneut der Startknopf zu drücken (`waiting_start`/`press_start`).
 
 ### Assistenten
 
