@@ -15,6 +15,10 @@ Sicherheitsrelevante Änderungen sind mit **Sicherheit** gekennzeichnet. Nummern
 
 ### Behoben
 
+- Werksreset, Update und „Maschine neu koppeln“ sind nach dem Stoppen eines Programms nicht mehr als „beschäftigt“
+  gesperrt, solange die Maschine eingeschaltet bleibt. Gesperrt ist nur noch, solange Motor, Heizung, Warmhalten oder
+  eine Restzeit wirklich laufen.
+
 - Eine nicht lesbare SD-Karte fällt jetzt auf: Die Box meldet den Zustand der Karte (fehlt / nicht lesbar), statt
   still auf den internen Speicher auszuweichen. Jeder Speicher hat eine Kennung, damit die App einen Kartentausch
   erkennt.

@@ -512,6 +512,17 @@ static esp_err_t h_scale_tare(httpd_req_t *req)
     return send_json(req, "200 OK", o);
 }
 
+// Beschäftigt = Reset, Update und Neukoppeln warten. Nicht schon bei `active`: Nach unserem Stopp (Restzeit 1 s)
+// bleibt die KCL95 oft in ihrer Sitzung (`machineActive`), obwohl Motor, Heizung und Restzeit stehen – dann wäre
+// die Box bis zum Ausschalten der Maschine gesperrt (Handtest 13.12., Q1). Rührintervall-Pausen haben Restzeit,
+// Warmhalten heizt – beides bleibt beschäftigt. Restzeit 1 s ist der Rest unseres eigenen Stopps.
+static bool busy(const appliance_status_t *st)
+{
+    if (sequencer_active()) return true;
+    if (!st->connected) return false;
+    return st->running || st->heating || st->keep_warm || (st->active && st->remaining_s > 1);
+}
+
 static esp_err_t h_stop(httpd_req_t *req)
 {
     if (!authorized(req)) return ESP_OK;
@@ -663,7 +674,7 @@ static esp_err_t h_repair(httpd_req_t *req)
     if (!authorized(req)) return ESP_OK;
     appliance_status_t st;
     appliance_get_status(&st);
-    if (sequencer_active() || (st.connected && st.active)) return send_error(req, "409 Conflict", "busy");
+    if (busy(&st)) return send_error(req, "409 Conflict", "busy");
     esp_err_t err = appliance_forget();
     if (err == ESP_ERR_INVALID_STATE) return send_error(req, "409 Conflict", "busy");
     if (err == ESP_ERR_NOT_SUPPORTED) return send_error(req, "501 Not Implemented", "not_supported");
@@ -988,7 +999,7 @@ static esp_err_t h_ota(httpd_req_t *req)
     }
     appliance_status_t st;
     appliance_get_status(&st);
-    if (sequencer_active() || (st.connected && st.active)) return send_error(req, "409 Conflict", "busy");
+    if (busy(&st)) return send_error(req, "409 Conflict", "busy");
 
     esp_err_t err = update_begin(req->content_len);
     if (err == ESP_ERR_INVALID_SIZE) return send_error(req, "413 Payload Too Large", "size");
@@ -1032,7 +1043,7 @@ static esp_err_t h_reset(httpd_req_t *req)
     }
     appliance_status_t st;
     appliance_get_status(&st);
-    if (sequencer_active() || (st.connected && st.active)) return send_error(req, "409 Conflict", "busy");
+    if (busy(&st)) return send_error(req, "409 Conflict", "busy");
     ESP_LOGW(TAG, "Werksreset aus der App%s", wipe ? " - alles loeschen" : "");
     if (wipe) {
         if (factory_wipe_later(500) != ESP_OK) return send_error(req, "503 Service Unavailable", "memory");
